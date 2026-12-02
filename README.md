@@ -2,7 +2,7 @@
 
 <img src="docs/assets/banner-dsh-deepseek-web-login.jpg" alt="dsh-deepseek-web-login — 用 chat.deepseek.com 网页版登录态驱动 DSH agent" width="900">
 
-[**中文**](README.md) · [English](README.en.md)
+[**中文**](README.md) · [English](README.en.md) · [Español](README.es.md)
 
 <!-- badges -->
 [![License](https://img.shields.io/badge/license-Apache--2.0-263146?style=flat-square&labelColor=0b1220)](LICENSE)
@@ -690,6 +690,7 @@ DSH Desktop 用的是 `desktop` profile，而注入器的 junction 默认建在 
 | 文档 | 内容 |
 |---|---|
 | [README.en.md](README.en.md) | English README |
+| [README.es.md](README.es.md) | README en español |
 | [LICENSE](LICENSE) · [NOTICE](NOTICE) | Apache-2.0 全文 · 版权与第三方声明 |
 | [docs/assets/](docs/assets) | 本文所有示意图（SVG 源文件，可自行改） |
 | `src/protocol.ts` | 工具协议与流式过滤器（含每条修复策略的注释与实测案例） |
