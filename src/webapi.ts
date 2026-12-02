@@ -24,6 +24,7 @@ import { join } from 'node:path'
 import { resolveDshHome, webLoginDir } from './paths.ts'
 import type { WebAuth } from './auth.ts'
 import { AdapterLlmError, describeError, httpErrorCode, parseRetryAfterMs } from './auth.ts'
+import { checkErrorKind } from './auth-status.ts'
 // 默认区间来自 gate.ts —— 设置页的滑块边界与这里的默认值必须是**同一份**，否则界面显示的和实际跑的不是一回事。
 import {
   DEFAULT_CLEANUP_BATCH,
@@ -924,7 +925,7 @@ export async function createPowHeader(auth: WebAuth, targetPath: string, signal?
     const retryAfter = parseRetryAfterMs(resp.headers.get('retry-after'))
     throw new AdapterLlmError(
       `DeepSeek PoW challenge failed (HTTP ${resp.status})${text ? `: ${text.slice(0, 160)}` : ''}`,
-      httpErrorCode(resp.status),
+      httpErrorCode(resp.status, text),
       { status: resp.status, ...(retryAfter !== undefined ? { providerRetryAfterMs: retryAfter } : {}) },
     )
   }
@@ -1004,7 +1005,7 @@ export async function uploadImageFile(
   if (!resp.ok) {
     throw new AdapterLlmError(
       `DeepSeek 图片上传失败 (HTTP ${resp.status})${text ? `: ${text.slice(0, 160)}` : ''}`,
-      httpErrorCode(resp.status),
+      httpErrorCode(resp.status, text),
       { status: resp.status },
     )
   }
@@ -1037,7 +1038,7 @@ export async function createChatSession(auth: WebAuth, signal?: AbortSignal): Pr
     const retryAfter = parseRetryAfterMs(resp.headers.get('retry-after'))
     throw new AdapterLlmError(
       `DeepSeek session create failed (HTTP ${resp.status})${text ? `: ${text.slice(0, 160)}` : ''}`,
-      httpErrorCode(resp.status),
+      httpErrorCode(resp.status, text),
       { status: resp.status, ...(retryAfter !== undefined ? { providerRetryAfterMs: retryAfter } : {}) },
     )
   }
@@ -1697,6 +1698,7 @@ export async function validateAuth(
   /** F1（0.2.0）：users/current 自带的限流状态（chat.is_muted / mute_until），探活顺手带回。 */
   limit?: { muted: boolean; untilMs?: number }
   error?: string
+  errorKind?: 'auth' | 'restricted' | 'transport'
 }> {
   try {
     const resp = await activeFetch(`${DS_BASE}/api/v0/users/current`, { headers: buildDsHeaders(auth), signal })
@@ -1709,7 +1711,7 @@ export async function validateAuth(
       }
       // 形状校验（纯函数，见 classifyAuthEnvelope 的注释）
       const verdict = classifyAuthEnvelope(json)
-      if (!verdict.ok) return verdict
+      if (verdict.ok === false) return { ...verdict, errorKind: checkErrorKind(verdict.error) }
       const payload = json?.data?.biz_data ?? json?.data
       const user = payload?.user ?? payload ?? {}
       const display = pickUserDisplay(user)
@@ -1735,13 +1737,21 @@ export async function validateAuth(
       await createPowHeader(auth, '/api/v0/chat/completion', signal)
       return { ok: true }
     }
-    return { ok: false, error: `users/current HTTP ${resp.status}` }
+    const text = await resp.text().catch(() => '')
+    const code = httpErrorCode(resp.status, text)
+    return {
+      ok: false,
+      // 分类可读响应体，但不把上游任意正文写进账号文件、日志或状态响应。
+      error: `users/current HTTP ${resp.status}${code === 'AUTH' ? '：凭证无效' : code === 'ACCESS_DENIED' ? '：访问受限' : ''}`,
+      errorKind: code === 'AUTH' ? 'auth' : code === 'ACCESS_DENIED' ? 'restricted' : 'transport',
+    }
   } catch (error: any) {
     // ⚠️ 必须走 describeError（沿 cause 链）而不是 `error.message`：fetch 失败时
     // 外层只有一句 `fetch failed`，真正的原因（`net::ERR_NETWORK_IO_SUSPENDED` /
     // `getaddrinfo ENOTFOUND` / `ECONNREFUSED`）在 `cause` 里。
     // 2026-09-29 现场：面板上一排账号写着「校验失败：fetch failed」，无从判断是休眠还是断网。
-    return { ok: false, error: describeError(error) }
+    const message = describeError(error)
+    return { ok: false, error: message, errorKind: checkErrorKind(message) }
   }
 }
 
@@ -3283,7 +3293,7 @@ async function openCompletion(
       // 2026-10-02 用户现场：登录态过期 ⇒ 401 ⇒ 会话被弃 ⇒ 重登后"网页端又新建一个窗口"、
       // 29 条历史全量重发（他要的恰恰是"回到原来那个会话接着聊"）。
       const rejected =
-        error instanceof AdapterLlmError && (error.code === 'AUTH' || error.code === 'RATE_LIMIT')
+        error instanceof AdapterLlmError && (error.code === 'AUTH' || error.code === 'RATE_LIMIT' || error.code === 'ACCESS_DENIED')
       if (rejected) keepIds?.add(sessionId)
       else {
         retireSession(sessionId)
@@ -3299,27 +3309,29 @@ async function openCompletion(
 
     if (!resp.ok) {
       const text = await resp.text().catch(() => '')
-      const code = httpErrorCode(resp.status)
+      const code = httpErrorCode(resp.status, text)
       const retryAfter = parseRetryAfterMs(resp.headers.get('retry-after'))
       const hint =
         code === 'AUTH'
           ? ' —— 网页登录态可能已过期，请到「设置 → DeepSeek 网页登录」重新登录'
-          : code === 'RATE_LIMIT'
-            ? ' —— 网页版限流'
-            : ''
+          : code === 'ACCESS_DENIED'
+            ? ' —— 访问受限；本次已停止自动重试并保留登录态，请等待服务限制解除，不要反复重登'
+            : code === 'RATE_LIMIT'
+              ? ' —— 网页版限流'
+              : ''
       // 🔴 认证/限流被拒时**不要**退役会话（旧写法是无条件 `retireSession() // 失败即弃`）。
-      // 401/403 说的是**令牌**过期、429 说的是**账号级**限流 —— 跟"这个会话"毫无关系：
+      // 401 说的是认证失败、403 可能是访问限制、429 说的是**账号级**限流 —— 跟"这个会话"毫无关系：
       // 换一个新会话账号照样被限，唯一的后果是把用户的对话丢掉（他重新登录后只能新建会话、
       // 把历史全量重发一遍）。2026-10-02 现场：登录态过期 ⇒ 401 ⇒ 会话被弃 ⇒
       // `feed-decisions` 里同账号冒出 `new-session`、网页端"又新建一个窗口"。
       // 会话真的废了会由**业务码**显式告知（`isInvalidSessionError`），那条路径照旧退役；
       // 5xx / 网络失败 / 取消也照旧退役（服务端可能已经开始生成，会话停在半路 —— N04 的意图）。
-      if (code === 'AUTH' || code === 'RATE_LIMIT') keepIds?.add(sessionId)
+      if (code === 'AUTH' || code === 'RATE_LIMIT' || code === 'ACCESS_DENIED') keepIds?.add(sessionId)
       else {
         retireSession(sessionId)
         params.onDeleteSession?.(sessionId)
       }
-      // 0.6.8：AUTH（HTTP 401/403）也走"能不能换号"这条判据 ——
+      // 0.6.8：认证失败（HTTP 401，或 403 响应体明确说明凭证无效）也走"能不能换号"这条判据 ——
       // 能换号 ⇒ 5s 后重发，由重发前的检查点换上可用账号，整轮自己接下去（用户不用手点「继续」）；
       // 不能 ⇒ 10 分钟（> maxDelayMs）⇒ 重试策略直接放弃，行为与加这个功能之前一致。
       const authRetryAfterMs =

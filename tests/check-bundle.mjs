@@ -10,6 +10,12 @@ const srcAccounts = readFileSync('src/accounts.ts', 'utf8')
 const srcWebapi = readFileSync('src/webapi.ts', 'utf8')
 const srcBrowserTransport = readFileSync('src/browser-transport.ts', 'utf8')
 const srcIndex = readFileSync('src/index.ts', 'utf8')
+// 限定真实复核分支，不用任意字符窗口（增加限制状态处理不应让接线断言假红）。
+const recheckStart = host.indexOf('if (!info.ok && info.code === "AUTH" && accountId)')
+const authRecheck = recheckStart < 0 ? '' : host.slice(recheckStart, host.indexOf('if (info.ok && accountId)', recheckStart))
+const probeStart = host.indexOf('async function probeOnce(')
+const probeEnd = host.indexOf('function planRelogin(', probeStart)
+const probeBundle = probeStart < 0 || probeEnd < 0 ? '' : host.slice(probeStart, probeEnd)
 
 const checks = {
   'XML 工具调用解析器': host.includes('function_calls') && host.includes('<parameter'),
@@ -236,6 +242,7 @@ const checks = {
       return (
         plan({ ok: true }) === 'already-valid' &&
         plan({ ok: false, errorKind: 'transport' }) === 'network' &&
+        plan({ ok: false, errorKind: 'restricted' }) === 'restricted' &&
         plan({ ok: false, errorKind: 'auth' }) === 'fresh-login' &&
         // 探不了（凭证不可用 / 抛错）⇒ 按原语义走全新登录
         plan(undefined) === 'fresh-login'
@@ -259,10 +266,9 @@ const checks = {
       return text.includes('fetch failed') && text.includes('ERR_NETWORK_IO_SUSPENDED')
     })(),
   'host 只把授权类失败写进 lastVerifyError（网络类写 lastCheckError，且不覆盖授权结论）':
-    /lastVerifyError: failure,\s*lastCheckError: void 0/.test(host) &&
-    /\{ lastCheckError: failure \}/.test(host),
+    /outcome\.errorKind === ["']auth["'] \? \{[^}]*lastVerifyError: failure,\s*lastCheckError: void 0\s*\} : \{ lastCheckError: outcome\.errorKind === ["']transport["'] \? restrictionCheckError\([^)]*\) \?\? failure : failure \}/.test(probeBundle),
   'host 重登前先探活（能用就直接恢复，不打开登录窗口）':
-    /const plan = planRelogin\(probe\)/.test(host) && host.includes('alreadyValid: true'),
+    /const plan = probe\?\.ok && hasKnownRestriction\(readAccount\(id\)\) \? ["']restricted["'] : planRelogin\(probe\)/.test(host) && host.includes('alreadyValid: true'),
   'host 面板能拿到网络类失败字段（否则界面无从区分"需要重登"与"未能校验"）':
     host.includes('lastCheckError: record.lastCheckError'),
   'host 适配器配置也带上 maxRequestIntervalMs': host.includes('maxRequestIntervalMs: gate.settings().maxRequestIntervalMs'),
@@ -488,11 +494,12 @@ const checks = {
   //    （否则切到死号时界面完全静默，用户只看到一条报错）；
   // ③ 切号前先探活，失败带 needsRelogin 拦下（别让用户白切一轮）。
   'host 账号登录态可见性三处接线（0.1.61）':
-    /lastVerifiedAt:\s*at[\s\S]{0,80}?unverified:\s*false/.test(host) &&
+    // 限定 probe 的成功 patch，不能靠固定字符窗口或匹配其他函数中的同名字段。
+    /const patch = \{[^}]*lastVerifiedAt:\s*at,[^}]*lastVerifyError:\s*void 0,[^}]*unverified:\s*false\s*\}/.test(probeBundle) &&
     // 0.2.0（F2）：AUTH 不再直接写 lastVerifyError —— 先 validateAuth 复核，
     // 确认失效的回调里才落。守"复核在前、落盘在后"这个顺序。
     /info\.code\s*===\s*["']AUTH["'][\s\S]{0,240}?validateAuth\(/.test(host) &&
-    /info\.code\s*===\s*["']AUTH["'][\s\S]{0,1200}?lastVerifyError:\s*\{/.test(host) &&
+    /verdict\.errorKind[\s\S]*?===\s*["']auth["'][\s\S]*?lastVerifyError:\s*failure/.test(authRecheck) &&
     /probeOnce\(target[\s\S]{0,700}?needsRelogin/.test(host),
 
   // 0.1.62（2026-09-14）：链式投喂 —— 这四条都是**接线**，纯函数测试守不住。
@@ -524,7 +531,8 @@ const checks = {
   'host 的探活把限流状态写回账号记录（is_muted=false 时清标记）':
     /outcome\.limit\.muted && outcome\.limit\.untilMs[\s\S]{0,80}?observedAt: at/.test(host),
   'host 的 AUTH 复核：探活通过则不标记（端点级误判有出口）':
-    /verdict\.ok[\s\S]{0,200}?按端点级误判处理，不标记失效/.test(host),
+    /verdict\.ok[\s\S]*?lastVerifyError: void 0[\s\S]*?按端点级误判处理，不标记失效/.test(authRecheck) &&
+    /restrictionCheckError\(/.test(authRecheck),
   'host 的 busy 判据不再误吃英文限流文案（R6，"try again later" 已剔除）':
     /being generated\|请稍后再试\|稍后再试\|正在生成/.test(host) &&
     !/being generated\|try again later/.test(host),
@@ -708,7 +716,7 @@ const checks = {
     /plan === ["']network["'][\s\S]{0,700}?clearLoginState\(\)/.test(host) &&
     /fresh === true[\s\S]{0,140}?clearLoginState\(\)/.test(host),
   'host 重登的走哪条路由**探活结果**决定（不再只看记录上的标记）':
-    /const plan = planRelogin\(probe\)/.test(host) &&
+    /const plan = probe\?\.ok && hasKnownRestriction\(readAccount\(id\)\) \? ["']restricted["'] : planRelogin\(probe\)/.test(host) &&
     // 负向（限定代码行，排除注释）：真的删掉旧判据 —— 注释里引用旧写法是允许的
     // （这条差点变成"注释让它永久为真"的空断言，2026-09-29 踩）
     !/^\s*const stale = !!/m.test(host) &&
@@ -767,7 +775,7 @@ const checks = {
   // 0.6.6：重登不再一进门就清登录态 —— 先探活，只有**授权真的失效**才清。
   // （旧断言守的是"有 lastVerifyError 就清"，那正是"点重登还要我输密码"的成因。）
   'host 重登：先探活，三条分支都在（只有授权失效那条清登录态）':
-    /const plan = planRelogin\(probe\)/.test(host) &&
+    /const plan = probe\?\.ok && hasKnownRestriction\(readAccount\(id\)\) \? ["']restricted["'] : planRelogin\(probe\)/.test(host) &&
     /plan === ["']already-valid["']/.test(host) &&
     /plan === ["']network["']/.test(host) &&
     // 结构断言：清理发生在两条早退**之后**（网络类 / 已恢复都到不了这里）
@@ -869,8 +877,11 @@ const checks = {
   'host 的失效判据是**白名单**（只认授权类字样；网络类必须放行，否则一次断网就锁死健康账号）':
     /function isAuthFailureMessage\(message\)/.test(host) &&
     host.includes('authorization failed|invalid token|unauthori[sz]ed') &&
-    // 正向：状态码要带 HTTP 前缀（裸数字会认错）
-    /HTTP\\s\*40\[13\]\\b/.test(host),
+    // 401 可以提示凭证失效；403 必须按访问拒绝处理，除非响应体说明 token 无效。
+    /HTTP\\s\*401\\b/.test(host) &&
+    /HTTP\\s\*403\\b/.test(host) &&
+    host.includes('ACCESS_DENIED') &&
+    host.includes('停止自动重试'),
   // ⚠️ 锚点必须锁进唯一表达式 —— 0.1.78 的 `attempt < 2` 就是被无关代码蒙混、改坏了也不报红。
   'host 图片上传遇授权失败即中止剩余（并算出 skipped 数量，而不是默默少传几张）':
     /if \(error\?\.code === "AUTH"\) \{\s*skippedByAuth = kept\.length - attempted;/.test(host),
@@ -1078,12 +1089,12 @@ const checks = {
   // ── 0.6.29：账号级失败不许把会话丢掉 ───────────────────────────────────────
   // 旧实现在三处失败分支都 `retireSession()`（"失败即弃"）⇒ 登录态过期（401）后重新登录，
   // 槽是空的 ⇒ 新建网页端会话 + 整段历史全量重发（用户现场 2026-10-02：网页端"又新建一个窗口"）。
-  // 401/429/muted/busy/throttled 都是**账号级**状态，换新会话照样被限 ⇒ 保住原会话才对。
+  // 401/403/429/muted/busy/throttled 都是**账号级**状态，换新会话照样被限 ⇒ 保住原会话才对。
   'host 的账号级失败（认证/限流）改记 keepIds，不再退役会话':
-    /error instanceof AdapterLlmError && \(error\.code === "AUTH" \|\| error\.code === "RATE_LIMIT"\)\) keepIds\?\.add\(sessionId\)/.test(
+    /error instanceof AdapterLlmError && \(error\.code === "AUTH" \|\| error\.code === "RATE_LIMIT" \|\| error\.code === "ACCESS_DENIED"\)\) keepIds\?\.add\(sessionId\)/.test(
       host,
     ) &&
-    /if \(code === "AUTH" \|\| code === "RATE_LIMIT"\) keepIds\?\.add\(sessionId\)/.test(host) &&
+    /if \(code === "AUTH" \|\| code === "RATE_LIMIT" \|\| code === "ACCESS_DENIED"\) keepIds\?\.add\(sessionId\)/.test(host) &&
     // ⚠️ 打包器会**去掉单语句的花括号**（源里的 `if (x) { a() }` 在产物里是 `if (x) a()`）⇒
     // 断言里别写花括号，否则必然假红。
     /if \(accountLevel\)[\s\S]{0,24}?keepIds\?\.add\(sessionId\)/.test(host),

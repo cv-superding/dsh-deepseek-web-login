@@ -10,6 +10,7 @@
  * 不依赖 DSH 内部包的可解析性 —— 任何装配路径（注入 / bundle / patch）都能加载。
  */
 import { maskIdentifier, readAuth, refreshVerifiedIdentity, withVerifiedIdentity, writeAuth, type WebAuth } from './auth.ts'
+import { checkErrorKind, hasKnownRestriction, restrictionCheckError } from './auth-status.ts'
 import { createRequire } from 'node:module'
 import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
@@ -635,6 +636,9 @@ export function apply(ctx: any, config: Config = {}): void {
   ): Promise<{ ok: boolean; message: string; display?: string; verified?: boolean; error?: string }> {
     const target = readAccount(targetId)
     if (!target) return { ok: false, message: '账号不存在（可能已被移除）', error: 'missing-account' }
+    if (hasKnownRestriction(target)) {
+      return { ok: false, message: '账号访问受限：已跳过自动重登并保留凭证，请等待服务限制解除后复查', error: 'access-restricted' }
+    }
     const entry = credentialForDisplay(target.user?.display)
     if (!entry) {
       return {
@@ -818,7 +822,12 @@ export function apply(ctx: any, config: Config = {}): void {
           `deepseek-web: 账号被临时限制，已记录解除时间 ${new Date(Number(info.mutedUntilMs)).toLocaleString()}`,
         )
       }
-      // 0.1.61：AUTH 失败（服务端判 token 无效 / HTTP 401·403）立刻回写账号状态 ——
+      if (!info.ok && info.code === 'ACCESS_DENIED' && accountId) {
+        updateAccount(accountId, {
+          lastCheckError: { at: new Date().toISOString(), message: 'HTTP 403：访问受限，请等待服务限制解除后复查' },
+        })
+      }
+      // 0.1.61：AUTH 失败（服务端明确判 token 无效 / HTTP 401）复核后回写账号状态 ——
       // 之前 `lastVerifyError` 只由 30 分钟一次的探活写入，刚切到死号时界面完全静默：
       // 用户只看到一条报错，不知道是哪个账号的登录态死了（实测 2026-09-14 切号后的空窗）。
       // 回写之后账号库会立刻出现红标「需要重新登录」。
@@ -833,24 +842,49 @@ export function apply(ctx: any, config: Config = {}): void {
         if (record) {
           validateAuth(record, AbortSignal.timeout(20_000))
             .then((verdict) => {
+              // 复核期间账号可能已更新凭证或被移除，迟到结果不能污染新状态。
+              if (readAccount(accountId)?.token !== record.token) return
               if (verdict.ok) {
                 // 复核通过 ⇒ 顺手清掉上一次的失败标记：端点级误判之后，如果更早之前
                 // 被标过失效，这次复核证明账号活着，应当解锁（与 probeOnce 成功清标记同一语义）。
-                updateAccount(accountId, { lastVerifyError: undefined })
+                const at = new Date().toISOString()
+                updateAccount(accountId, {
+                  lastVerifyError: undefined,
+                  lastCheckError: restrictionCheckError(readAccount(accountId)?.lastCheckError, verdict.limit, at),
+                  lastVerifiedAt: at,
+                  ...(verdict.limit ? {
+                    limit: verdict.limit.muted && verdict.limit.untilMs
+                      ? { untilMs: verdict.limit.untilMs, observedAt: at }
+                      : undefined,
+                  } : {}),
+                })
+                const nextStep = hasKnownRestriction(readAccount(accountId))
+                  ? '访问限制尚未确认解除，请停止请求并等待复查'
+                  : '本轮仍按失败计，可稍后重试'
                 logger.info?.(
-                  `deepseek-web: 账号 ${accountId} 请求被判 AUTH，但只读探活通过 —— 按端点级误判处理，不标记失效（本轮仍按失败计，重发即可）`,
+                  `deepseek-web: 账号 ${accountId} 请求被判 AUTH，但只读探活通过 —— 按端点级误判处理，不标记失效（${nextStep}）`,
                 )
                 return
               }
-              updateAccount(accountId, {
-                lastVerifyError: {
-                  at: new Date().toISOString(),
-                  message: String(info.message ?? '登录态无效，请重新登录'),
-                },
-              })
-              logger.warn?.(
-                `deepseek-web: 账号 ${accountId} AUTH 复核确认失效（${verdict.error ?? '探活未通过'}），已标记为「需要重新登录」`,
-              )
+              const failure = {
+                at: new Date().toISOString(),
+                message: String(verdict.error ?? info.message ?? '状态校验未通过'),
+              }
+              if ((verdict.errorKind ?? checkErrorKind(verdict.error)) === 'auth') {
+                updateAccount(accountId, { lastVerifyError: failure, lastCheckError: undefined })
+                logger.warn?.(
+                  `deepseek-web: 账号 ${accountId} AUTH 复核确认凭证失效（${failure.message}），已标记为「需要重新登录」`,
+                )
+              } else {
+                updateAccount(accountId, {
+                  lastCheckError: (verdict.errorKind ?? checkErrorKind(verdict.error)) === 'transport'
+                    ? restrictionCheckError(readAccount(accountId)?.lastCheckError, undefined, failure.at) ?? failure
+                    : failure,
+                })
+                logger.warn?.(
+                  `deepseek-web: 账号 ${accountId} AUTH 复核未确认凭证失效（${failure.message}），仅记录校验问题、不锁定账号`,
+                )
+              }
             })
             .catch((error) => {
               logger.warn?.(
@@ -1336,6 +1370,17 @@ export function apply(ctx: any, config: Config = {}): void {
              * 串行 + 互斥：单次探活虽轻，一口气并发 7 个也会像脚本；狂点按钮更不该叠起来打。
              */
             if (req.method === 'POST' && route === '/accounts/refresh') {
+              const refreshBody = await readJsonBody(req)
+              if (refreshBody?.id !== undefined && (typeof refreshBody.id !== 'string' || !refreshBody.id.trim())) {
+                sendJson(res, 400, { ok: false, error: '账号 id 必须是非空字符串' })
+                return
+              }
+              const requestedId = typeof refreshBody?.id === 'string' ? refreshBody.id : undefined
+              const requestedAccount = requestedId ? readAccount(requestedId) : undefined
+              if (requestedId && !requestedAccount) {
+                sendJson(res, 404, { ok: false, error: '账号不存在或已被移除' })
+                return
+              }
               if (accountsRefreshInFlight) {
                 sendJson(res, 200, { ok: false, error: '正在刷新，请稍候' })
                 return
@@ -1348,21 +1393,26 @@ export function apply(ctx: any, config: Config = {}): void {
                 // （0.6.6，2026-09-29：以前统称"需要重登"，一次休眠就把整库说成失效）。
                 let authFailed = 0
                 let transportFailed = 0
-                for (const account of listAccounts()) {
+                let restricted = 0
+                for (const account of requestedAccount ? [requestedAccount] : listAccounts()) {
                   const outcome = await probeOnce(account, {
                     info: (message) => logger.info?.(message),
                     warn: (message) => logger.warn?.(message),
                   })
-                  if (outcome?.ok) passed += 1
-                  else if (outcome) {
+                  if (outcome?.ok) {
+                    passed += 1
+                    // 身份校验成功与访问受限并不互斥；缺少 chat 时仍沿用未解除的限制。
+                    if (hasKnownRestriction(readAccount(account.id))) restricted += 1
+                  } else if (outcome) {
                     failed += 1
                     if (outcome.errorKind === 'auth') authFailed += 1
+                    else if (outcome.errorKind === 'restricted') restricted += 1
                     else transportFailed += 1
                   }
                 }
                 logger.info?.(
                   `deepseek-web: 手动刷新账号状态完成 —— 通过 ${passed}、授权失效 ${authFailed}、` +
-                    `网络未能校验 ${transportFailed}`,
+                    `网络未能校验 ${transportFailed}、访问受限 ${restricted}`,
                 )
                 sendJson(res, 200, {
                   ok: true,
@@ -1371,6 +1421,7 @@ export function apply(ctx: any, config: Config = {}): void {
                   failed,
                   authFailed,
                   transportFailed,
+                  restricted,
                 })
               } finally {
                 accountsRefreshInFlight = false
@@ -1592,10 +1643,14 @@ export function apply(ctx: any, config: Config = {}): void {
               const light = url.searchParams.get('light') === '1'
               const auth = getAuth()
               const summary = describeAuth(auth)
-              let validation: { ok: boolean; error?: string } | undefined
+              let validation: { ok: boolean; error?: string; errorKind?: 'auth' | 'restricted' | 'transport' } | undefined
               if (summary.loggedIn && !light) {
-                const check = await validateAuth(auth as WebAuth, AbortSignal.timeout(15_000))
-                validation = { ok: check.ok, ...(check.error ? { error: check.error } : {}) }
+                const check = await probeOnce(auth, logger, { timeoutMs: 15_000 }) ?? { ok: false, error: '没有可用凭证', errorKind: 'auth' as const }
+                validation = {
+                  ok: check.ok,
+                  ...(check.error ? { error: check.error } : {}),
+                  ...(check.errorKind ? { errorKind: check.errorKind } : {}),
+                }
                 if (check.ok && check.user && auth && (!auth.user || auth.user.display !== check.user.display)) {
                   // 补全**当前账号**的展示信息。
                   // ⚠️ 这里刻意不走 commitCapturedAuth：它不是"新捕获"，而是对当前账号的
@@ -1611,6 +1666,7 @@ export function apply(ctx: any, config: Config = {}): void {
                   if (target) refreshVerifiedIdentity(target.id, target.token, check.user)
                 }
               }
+              const authMeta = listAccounts().find((item) => item.token === auth?.token) ?? auth
               let registeredProviders: string[] = []
               try {
                 registeredProviders = (ctx.llm.listProviders() ?? []).map((provider: any) => String(provider?.id ?? provider))
@@ -1644,10 +1700,11 @@ export function apply(ctx: any, config: Config = {}): void {
                 },
                 auth: {
                   ...summary,
-                  limitUntilMs: Number.isFinite((auth as any)?.limit?.untilMs) ? (auth as any).limit.untilMs : null,
-                  limitObservedAt: (auth as any)?.limit?.observedAt ?? null,
-                  lastVerifiedAt: (auth as any)?.lastVerifiedAt ?? null,
-                  lastVerifyError: (auth as any)?.lastVerifyError ?? null,
+                  limitUntilMs: Number.isFinite((authMeta as any)?.limit?.untilMs) ? (authMeta as any).limit.untilMs : null,
+                  limitObservedAt: (authMeta as any)?.limit?.observedAt ?? null,
+                  lastVerifiedAt: (authMeta as any)?.lastVerifiedAt ?? null,
+                  lastVerifyError: (authMeta as any)?.lastVerifyError ?? null,
+                  lastCheckError: (authMeta as any)?.lastCheckError ?? null,
                 },
                 validation,
                 models: MODEL_SPECS.map((spec) => ({
@@ -1740,7 +1797,7 @@ export function apply(ctx: any, config: Config = {}): void {
                 info: (message) => logger.info?.(message),
                 warn: (message) => logger.warn?.(message),
               }).catch(() => undefined)
-              const plan = planRelogin(probe)
+              const plan = probe?.ok && hasKnownRestriction(readAccount(id)) ? 'restricted' : planRelogin(probe)
               if (plan === 'already-valid') {
                 logger.info?.(
                   `deepseek-web: 重登前探活通过（${target.id}）—— 凭证本来就可用，不打开登录窗口、不清任何东西`,
@@ -1764,6 +1821,14 @@ export function apply(ctx: any, config: Config = {}): void {
                     `网络暂时不通，没能校验这条账号：${probe?.error ?? '未知原因'}。` +
                     '它的凭证没有被改动过 —— 网络恢复后再点一次即可，不需要重新登录',
                 })
+                return
+              }
+              if (plan === 'restricted') {
+                const message =
+                  `服务端拒绝访问这条账号（${probe?.error ?? '账号访问受限'}），没有证据表明凭证已失效。` +
+                  '本次未清理登录态、未打开登录窗口；请停止请求，稍后点「刷新状态」复查。'
+                logger.warn?.(`deepseek-web: 重登前探活遇到访问拒绝（${target.id}）—— 不清登录态、不打开窗口`)
+                sendJson(res, 200, { ok: false, restricted: true, error: message })
                 return
               }
               // fresh-login：授权类失败（或压根探不了）⇒ 复用浏览器登录态无解，

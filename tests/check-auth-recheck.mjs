@@ -20,7 +20,8 @@ import { join } from 'node:path'
 const HOME = mkdtempSync(join(tmpdir(), 'dswl-recheck-'))
 process.env.DSH_HOME = HOME
 
-const { listAccounts, upsertAccount } = await import('../src/accounts.ts')
+const { listAccounts, upsertAccount, readAccount, updateAccount, removeAccount, activeAccountId } = await import('../src/accounts.ts')
+const { hasKnownRestriction } = await import('../src/auth-status.ts')
 const { writeAuth } = await import('../src/auth.ts')
 const { probeOnce } = await import('../src/probe.ts')
 const { setFetchImpl } = await import('../src/webapi.ts')
@@ -104,6 +105,17 @@ await test('F1：muted=true 但服务端没给 mute_until → 不写 limit（没
   await probeOnce(AUTH)
   const record = listAccounts().find((item) => item.token === AUTH.token)
   assert.equal(record?.limit, undefined, '无解除时间的受限不写 untilMs=0（徽章也不亮）')
+})
+
+await test('F1：HTTP 403 访问拒绝只记校验问题，不把账号标成失效', async () => {
+  writeAuth(AUTH)
+  upsertAccount({ ...AUTH, id: 'acc_F1_403' })
+  setFetchImpl(async () => new Response('Forbidden', { status: 403 }))
+  const outcome = await probeOnce(AUTH)
+  const record = listAccounts().find((item) => item.token === AUTH.token)
+  assert.equal(outcome?.errorKind, 'restricted')
+  assert.equal(record?.lastVerifyError, undefined, '403 单独不能锁定登录态')
+  assert.ok(record?.lastCheckError, '访问拒绝应保留为一般校验问题')
 })
 
 // ── F2：AUTH 先复核再标记 ───────────────────────────────────
@@ -213,6 +225,119 @@ await test('F2：请求 AUTH + 复核探活也失败 ⇒ 确认失效，照旧�
     return r?.lastVerifyError !== undefined
   }, '复核确认失效并标记')
 })
+
+await test('F2：请求 AUTH + 复核返回 HTTP 500 ⇒ 仅记校验问题，不锁定账号', async () => {
+  const networkAuth = { ...AUTH, token: 'tok-recheck-network' }
+  writeAuth(networkAuth)
+  upsertAccount({ ...networkAuth, id: 'acc_F2c' })
+  currentHits = 0
+  const adapter = await bootAdapter()
+  setFetchImpl(async (input) => {
+    const url = String(input)
+    if (url.includes('chat_session/create')) {
+      return new Response(JSON.stringify({ code: 0, data: { biz_data: { id: 's-1' } } }), { status: 200 })
+    }
+    if (url.includes(CHALLENGE_URL)) {
+      return new Response(JSON.stringify({ code: 40003, msg: 'Authorization Failed (invalid token)' }), { status: 200 })
+    }
+    if (url.includes(CURRENT_URL)) {
+      currentHits += 1
+      return new Response('upstream unavailable', { status: 500 })
+    }
+    return new Response('not found', { status: 404 })
+  })
+  await driveOneAuthRound(adapter)
+  await waitFor(() => currentHits >= 1, '复核探活发出（currentHits>=1）')
+  await waitFor(() => {
+    const record = listAccounts().find((item) => item.token === networkAuth.token)
+    return record?.lastCheckError !== undefined
+  }, '网络复核结果仅记入 lastCheckError')
+  const record = listAccounts().find((item) => item.token === networkAuth.token)
+  assert.equal(record?.lastVerifyError, undefined, 'HTTP 500 不能被当成凭证失效')
+})
+
+for (const stage of ['chat_session/create', CHALLENGE_URL]) {
+  await test(`adapter：${stage} 返回 403 只发一次，不进 AUTH 复核/重试/清会话`, async () => {
+    for (const record of listAccounts()) removeAccount(record.id)
+    writeAuth(AUTH)
+    const id = activeAccountId()
+    const hits = []
+    const adapter = await bootAdapter()
+    setFetchImpl(async (input) => {
+      const url = String(input)
+      hits.push(url)
+      if (url.includes(stage)) return new Response('Forbidden', { status: 403 })
+      if (url.includes('chat_session/create')) return new Response(JSON.stringify({ code: 0, data: { biz_data: { id: 's-denied' } } }))
+      throw new Error(`不允许的后续请求：${url}`)
+    })
+    let caught
+    try {
+      for await (const _ of adapter.stream({ purpose: 'chat', messages: [{ role: 'user', content: 'offline test' }] })) {}
+    } catch (error) { caught = error }
+    assert.ok(caught, '必须把访问拒绝反馈给调用方')
+    assert.equal(caught.code, 'ACCESS_DENIED')
+    assert.equal(hits.filter((url) => url.includes(stage)).length, 1)
+    assert.equal(hits.length, stage === 'chat_session/create' ? 1 : 2)
+    assert.equal(readAccount(id).lastVerifyError, undefined)
+    assert.ok(hasKnownRestriction(readAccount(id)))
+    assert.equal(readAccount(id).token, AUTH.token)
+  })
+}
+
+// 额外守住 Issue #26 的真实 adapter 接线，而不只测纯分类函数。
+for (const [name, makeResponse, restricted] of [
+  ['403', () => new Response('Forbidden', { status: 403 }), true],
+  ['HTTP200 仍 muted', () => new Response(JSON.stringify(mutedEnvelope(0))), true],
+  ['网络异常', () => { throw new Error('offline simulated transport failure') }, false],
+]) {
+  await test(`F2：AUTH 复核 ${name} 不误锁；受限不建议重发`, async () => {
+    for (const record of listAccounts()) removeAccount(record.id)
+    writeAuth(AUTH)
+    const id = activeAccountId()
+    currentHits = 0
+    hostLogs.length = 0
+    const adapter = await bootAdapter()
+    setFetchImpl(async (input) => {
+      const url = String(input)
+      if (url.includes('chat_session/create')) return new Response(JSON.stringify({ code: 0, data: { biz_data: { id: 's-extra' } } }))
+      if (url.includes(CHALLENGE_URL)) return new Response(JSON.stringify({ code: 40003, msg: 'Authorization Failed (invalid token)' }))
+      if (url.includes(CURRENT_URL)) { currentHits++; return makeResponse() }
+      throw new Error(`不允许的离线测试请求：${url}`)
+    })
+    await driveOneAuthRound(adapter)
+    await waitFor(() => currentHits > 0 && hostLogs.some((line) => /AUTH 复核|按端点级误判处理/.test(line)), '复核实际完成')
+    const record = readAccount(id)
+    assert.equal(record.lastVerifyError, undefined)
+    assert.equal(hasKnownRestriction(record), restricted)
+    if (restricted) assert.ok(!hostLogs.some((line) => line.includes('重发即可')))
+  })
+}
+
+for (const removed of [false, true]) {
+  await test(`F2：复核迟到时${removed ? '账号已删除' : 'token 已更换'}，不覆盖新状态`, async () => {
+    for (const record of listAccounts()) removeAccount(record.id)
+    writeAuth(AUTH)
+    const id = activeAccountId()
+    let resolveCurrent
+    const adapter = await bootAdapter()
+    setFetchImpl(async (input) => {
+      const url = String(input)
+      if (url.includes('chat_session/create')) return new Response(JSON.stringify({ code: 0, data: { biz_data: { id: 's-delayed' } } }))
+      if (url.includes(CHALLENGE_URL)) return new Response(JSON.stringify({ code: 40003, msg: 'Authorization Failed (invalid token)' }))
+      if (url.includes(CURRENT_URL)) return new Promise((resolve) => { resolveCurrent = resolve })
+      throw new Error(`不允许的离线测试请求：${url}`)
+    })
+    await driveOneAuthRound(adapter)
+    assert.equal(typeof resolveCurrent, 'function', '自证：复核已挂起')
+    if (removed) removeAccount(id)
+    else updateAccount(id, { token: 'offline-new-recheck-token', lastVerifyError: undefined })
+    const expected = readAccount(id)
+    resolveCurrent(new Response('unauthorized', { status: 401 }))
+    // 让 fetch/text/then 这一条已知的本地 promise 链全部落地，不发第二次请求。
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(readAccount(id), expected)
+  })
+}
 
 console.log()
 console.log(failures.length === 0 ? `通过 ${passed} 项，全部通过 ✅` : `通过 ${passed} 项，失败 ${failures.length} 项 ❌`)

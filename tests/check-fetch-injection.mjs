@@ -170,6 +170,22 @@ await run('40303 CHALLENGE_REQUIRED 要给出可执行指引，且不自动重�
   assert.ok(message.includes('浏览器窗口登录'), `文案要给出第一步动作：${message}`)
 })
 
+await run('HTTP 403 访问拒绝不误判凭证，也不自动重试', async () => {
+  let hits = 0
+  setFetchImpl(async () => {
+    hits += 1
+    return new Response('Forbidden', { status: 403 })
+  })
+  try {
+    const { thrown } = await complete()
+    assert.equal(thrown?.code, 'ACCESS_DENIED', `403 应保持为访问拒绝，实际 ${thrown?.code}`)
+    assert.ok(String(thrown?.message).includes('停止自动重试'), '应明确告知停止重试')
+    assert.equal(hits, 1, '限制状态不得被自动重试循环持续触发')
+  } finally {
+    setFetchImpl()
+  }
+})
+
 console.log()
 console.log(`通过 ${passed} 项${failures.length ? `，失败 ${failures.length} 项` : '，全部通过 OK'}`)
 for (const failure of failures) console.log('  ' + failure)

@@ -14,6 +14,7 @@ import {
 } from '../file-picker.ts'
 import { describeCookieLife } from '../cookies.ts'
 import { accountsSignature, shouldSyncAccounts } from '../account-sync.ts'
+import { checkErrorKind, hasKnownRestriction } from '../auth-status.ts'
 type ClientContext = {
   slots: any
   effect: any
@@ -27,6 +28,8 @@ interface StatusPayload {
   provider: string
   registeredProviders?: string[]
   electron: boolean
+  hasSavedCredential?: boolean
+  loginGuard?: { cooling: boolean; blockedUntil?: number }
   loginCapability?: { processType: string; canOpenWindow: boolean; browser: string | null }
   loginWindowOpen: boolean
   loginProgress: { open: boolean; startedAt?: string; captured?: { token: boolean; cookie: boolean; fingerprint: boolean; wasm: boolean }; lastError?: string; finished?: boolean }
@@ -50,6 +53,7 @@ interface StatusPayload {
     lastVerifiedAt?: string | null
     /** 最近一次主动探活失败。 */
     lastVerifyError?: { at: string; message: string } | null
+    lastCheckError?: { at: string; message: string } | null
     /** cookie 的过期构成（捕获时记下）。老记录 / 手动粘 token 时不存在。 */
     cookieLife?: {
       total: number
@@ -58,7 +62,7 @@ interface StatusPayload {
       latest?: { name: string; expiresAt: number; daysLeft: number }
     }
   }
-  validation?: { ok: boolean; error?: string }
+  validation?: { ok: boolean; error?: string; errorKind?: 'auth' | 'restricted' | 'transport' }
   /** 插件的本地状态目录（「关于」页展示用）。 */
   paths?: { webLogin?: string; accounts?: string; ledger?: string }
   models: { id: string; name: string; description: string; modelType: string; thinking: boolean; contextWindow: number }[]
@@ -319,10 +323,10 @@ background:var(--bd2);border-radius:4px}
 /* ── 标签页：把原来一页到底的 7 张卡拆成 4 页 ────────────────────────
    标签栏做成带边框的圆角容器。未选中态改用**颜色**表达（原来是 opacity .7 —— 
    透明度既压暗了文字又让 hover 没有明确的落点），当前页用下划线。 */
-.dsw-tabs{display:inline-flex;gap:2px;border:1px solid var(--bd);border-radius:var(--r-md);
+.dsw-tabs{display:inline-flex;flex-wrap:wrap;max-width:100%;box-sizing:border-box;gap:2px;border:1px solid var(--bd);border-radius:var(--r-md);
 padding:0 var(--sp-2);margin:var(--sp-1) 0 var(--sp-4);background:var(--bg1)}
 .dsw-tab{appearance:none;background:transparent;border:none;border-bottom:2px solid transparent;
-padding:8px 14px;font:inherit;font-size:13px;color:var(--fg2);cursor:pointer;
+flex:0 0 auto;white-space:nowrap;padding:8px 14px;font:inherit;font-size:13px;color:var(--fg2);cursor:pointer;
 transition:color .15s ease,border-color .15s ease}
 .dsw-tab:hover{color:var(--fg)}
 .dsw-tab.active{color:var(--fg);font-weight:500;border-bottom-color:var(--fg)}
@@ -429,6 +433,31 @@ background:var(--bg2);white-space:pre-wrap;font-size:12px}
 /* 整行染成纯错误色在深色底上会刺眼且发暗；混一点正文色压回来，色条仍然说明性质。 */
 .dsw-alert.ok{border-left:3px solid var(--ok);color:color-mix(in srgb,var(--ok) 72%,var(--fg))}
 .dsw-alert.err{border-left:3px solid var(--err);color:color-mix(in srgb,var(--err) 78%,var(--fg))}
+/* 状态优先：先说明能否使用、下一步，再展开凭证细节。复用现有语义色。 */
+.dsw-page{min-width:0;container-type:inline-size}
+.dsw-status-summary{margin:var(--sp-3) 0;padding:var(--sp-3);border:1px solid var(--bd2);
+  border-left:3px solid var(--accent);border-radius:var(--r-md);background:var(--bg2);color:var(--fg)}
+.dsw-status-summary.warn{border-left-color:var(--warn)}
+.dsw-status-summary.err{border-left-color:var(--err)}
+.dsw-status-summary p{margin:4px 0 0;color:var(--fg2)}
+.dsw-status-details{margin-top:var(--sp-3)}
+.dsw-status-details > summary{cursor:pointer;color:var(--fg2);padding:6px 0}
+.dsw-status-details > summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.dsw-login-actions .dsw-btn{min-height:36px}
+.dsw-login-actions .dsw-btn,.dsw-alert{overflow-wrap:anywhere;max-width:100%}
+.dsw-login-label{display:block;width:100%;color:var(--fg2);font-size:12px}
+.dsw-login-label .dsw-input{display:block;margin-top:4px}
+.dsw-cardhead .name{margin-right:8px}
+@container (max-width:520px){
+  .dsw-tab{padding:9px 10px}
+  .dsw-field{grid-template-columns:minmax(0,1fr)}
+  .dsw-field-ctrl{justify-self:stretch;flex-wrap:wrap}
+  .dsw-kv{grid-template-columns:minmax(0,1fr)}
+  .dsw-kv .k{border-top:1px solid var(--bd);padding-bottom:0;white-space:normal}
+  .dsw-kv > :not(.k){border-top:0;padding-top:0}
+  .dsw-account-actions{width:100%}
+  .dsw-badge{white-space:normal}
+}
 /* 用户开了"减少动态效果"就别再让元素滑来滑去。 */
 @media (prefers-reduced-motion:reduce){
 .dsw-page *{transition-duration:.01ms !important}
@@ -528,6 +557,9 @@ function Panel(): any {
     // ── 操作反馈：常驻在标签栏之上 ──────────────────────────────
     // 拆成标签页后，在「账号」页点按钮的反馈若落在别的页里就等于看不见，所以它不归属任何一页。
     const message = el('div', 'dsw-alert')
+    message.setAttribute('role', 'status')
+    message.setAttribute('aria-live', 'polite')
+    message.setAttribute('aria-atomic', 'true')
     message.style.display = 'none'
     page.append(message)
 
@@ -573,14 +605,16 @@ function Panel(): any {
      * jsonl，而多数人根本不打开这一页 —— 不为没看的页付代价。
      */
     const paneFirstShow: Record<string, (() => void) | undefined> = {}
-    const selectTab = (key: string): void => {
+    const selectTab = (key: string, focus = false): void => {
       for (const each of TAB_KEYS) {
         const on = each === key
         panes[each].hidden = !on
         tabButtons[each].classList.toggle('active', on)
         tabButtons[each].setAttribute('aria-selected', String(on))
+        tabButtons[each].tabIndex = on ? 0 : -1
         if (on) paneFirstShow[each]?.()
       }
+      if (focus) tabButtons[key].focus()
     }
     /**
      * 一级页签栏 + 把 7 个 pane 挂到页面上。
@@ -590,12 +624,29 @@ function Panel(): any {
      * 恢复时保留 `selectTab('account')`：不调用它，7 个 pane 都没有 `hidden` 属性 ⇒ 全部同时显示；
      * 而且 `paneFirstShow.token`（Token 统计）也只有经它才会触发。
      */
+    const panelId = `dsw-${Math.random().toString(36).slice(2)}`
+    const tabKey = (event: KeyboardEvent, keys: readonly string[], key: string, select: (key: string, focus: boolean) => void): void => {
+      const index = keys.indexOf(key)
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? keys.length - 1
+        : event.key === 'ArrowRight' ? (index + 1) % keys.length
+          : event.key === 'ArrowLeft' ? (index + keys.length - 1) % keys.length : -1
+      if (next < 0) return
+      event.preventDefault()
+      select(keys[next], true)
+    }
     const tabBar = el('div', 'dsw-tabs')
     tabBar.setAttribute('role', 'tablist')
+    tabBar.setAttribute('aria-label', 'DeepSeek 设置分类')
     for (const key of TAB_KEYS) {
       const btn = el('button', 'dsw-tab', TAB_LABELS[key]) as HTMLButtonElement
       btn.type = 'button'
       btn.setAttribute('role', 'tab')
+      btn.id = `${panelId}-tab-${key}`
+      panes[key].id = `${panelId}-pane-${key}`
+      btn.setAttribute('aria-controls', panes[key].id)
+      panes[key].setAttribute('aria-labelledby', btn.id)
+      panes[key].tabIndex = 0
+      btn.addEventListener('keydown', (event) => tabKey(event, TAB_KEYS, key, selectTab))
       btn.addEventListener('click', () => selectTab(key))
       tabButtons[key] = btn
       tabBar.append(btn)
@@ -615,20 +666,29 @@ function Panel(): any {
     const acctLibraryPane = el('div', 'dsw-pane')
     const acctPanes: Record<string, HTMLElement> = { status: acctStatusPane, library: acctLibraryPane }
     const acctButtons: Record<string, HTMLButtonElement> = {}
-    const selectAcctTab = (key: string): void => {
+    const selectAcctTab = (key: string, focus = false): void => {
       for (const each of ACCT_KEYS) {
         const on = each === key
         acctPanes[each].hidden = !on
         acctButtons[each].classList.toggle('active', on)
         acctButtons[each].setAttribute('aria-selected', String(on))
+        acctButtons[each].tabIndex = on ? 0 : -1
       }
+      if (focus) acctButtons[key].focus()
     }
     const acctTabBar = el('div', 'dsw-subtabs')
     acctTabBar.setAttribute('role', 'tablist')
+    acctTabBar.setAttribute('aria-label', '账号设置')
     for (const key of ACCT_KEYS) {
       const btn = el('button', 'dsw-subtab', ACCT_LABELS[key]) as HTMLButtonElement
       btn.type = 'button'
       btn.setAttribute('role', 'tab')
+      btn.id = `${panelId}-account-tab-${key}`
+      acctPanes[key].id = `${panelId}-account-pane-${key}`
+      btn.setAttribute('aria-controls', acctPanes[key].id)
+      acctPanes[key].setAttribute('aria-labelledby', btn.id)
+      acctPanes[key].tabIndex = 0
+      btn.addEventListener('keydown', (event) => tabKey(event, ACCT_KEYS, key, selectAcctTab))
       btn.addEventListener('click', () => selectAcctTab(key))
       acctButtons[key] = btn
       acctTabBar.append(btn)
@@ -648,10 +708,16 @@ function Panel(): any {
     loginTitle.append(badge)
     loginHead.append(loginTitle)
     loginCard.append(loginHead)
-    loginCard.append(el('p', 'dsw-carddesc', '凭证来自哪里、什么时候抓的、还剩多少寿命。'))
-
+    loginCard.append(el('p', 'dsw-carddesc', '先查看连接状态，再按提示处理；访问受限不等于凭证失效。'))
+    const statusSummary = el('div', 'dsw-status-summary')
+    const statusHeading = el('strong', undefined, '正在读取状态…')
+    const statusNext = el('p', undefined, '不会自动发起登录。')
+    statusSummary.append(statusHeading, statusNext)
+    loginCard.append(statusSummary)
+    const statusDetails = el('details', 'dsw-status-details') as HTMLDetailsElement
+    statusDetails.append(el('summary', undefined, '查看校验记录与凭证摘要'))
     const statusKv = el('div', 'dsw-kv')
-    loginCard.append(statusKv)
+    statusDetails.append(statusKv)
 
     // 账号级限制单独占一行 + 自己的倒计时。
     // 为什么要单独一行、还要挂定时器：这个状态**只在生成请求被拒时才能学到**
@@ -671,7 +737,7 @@ function Panel(): any {
       limitRow.style.display = ''
       limitRow.textContent =
         text === '已解除'
-          ? `账号级限制已解除（${shortTime(activeLimitUntilMs)}）。`
+          ? `预计限制时间已到（${shortTime(activeLimitUntilMs)}），不代表服务已恢复；请点「刷新状态」复查。`
           : `⚠️ 账号级限制：${text}（${shortTime(activeLimitUntilMs)} 解除，期间生成会被拒）`
     }
 
@@ -697,23 +763,29 @@ function Panel(): any {
     )
     accountCard.append(accountHint)
 
-    const loginActions = el('div', 'dsw-row')
+    const loginActions = el('div', 'dsw-row dsw-login-actions')
     loginActions.style.marginTop = '10px'
     const browserBtn = el('button', 'dsw-btn', '浏览器窗口登录') as HTMLButtonElement
     const externalBtn = el('button', 'dsw-btn ghost', '用我的默认浏览器登录') as HTMLButtonElement
     const recoverBtn = el('button', 'dsw-btn ghost', '从已登录窗口恢复') as HTMLButtonElement
-    const refreshBtn = el('button', 'dsw-btn ghost', '刷新状态') as HTMLButtonElement
-    loginActions.append(browserBtn, externalBtn, recoverBtn, refreshBtn)
-    loginCard.append(loginActions)
-    loginCard.append(
+    const refreshBtn = el('button', 'dsw-btn', '刷新状态') as HTMLButtonElement
+    loginActions.append(refreshBtn, browserBtn)
+    loginCard.append(loginActions, statusDetails)
+    const loginOptions = el('details', 'dsw-status-details') as HTMLDetailsElement
+    loginOptions.append(el('summary', undefined, '其他登录与恢复方式'))
+    const otherLoginActions = el('div', 'dsw-row dsw-login-actions')
+    otherLoginActions.append(recoverBtn, externalBtn)
+    loginOptions.append(otherLoginActions)
+    loginCard.append(loginOptions)
+    loginOptions.append(
       el(
         'p',
         'dsw-hint',
-        '「用我的默认浏览器登录」= 用系统浏览器打开 chat.deepseek.com（网页端若提示「使用环境异常」，走这条）。' +
+        '「用我的默认浏览器登录」会在系统浏览器打开 chat.deepseek.com。请遵守服务端提示和限制。' +
           '外部浏览器的登录态插件抓不到，所以要用 F12 控制台取 token 粘到下面那张卡（命令已备好）。',
       ),
     )
-    loginCard.append(
+    loginOptions.append(
       el(
         'p',
         'dsw-hint',
@@ -745,18 +817,45 @@ function Panel(): any {
     rememberWrap.append(rememberInput, el('span', undefined, ' 记住密码（本机明文）'))
     const autoLoginBtn = el('button', 'dsw-btn ghost', '用密码自动登录') as HTMLButtonElement
     const useSavedBtn = el('button', 'dsw-btn ghost', '用已保存密码重登') as HTMLButtonElement
-    credBox.append(emailInput, passInput, rememberWrap, autoLoginBtn, useSavedBtn)
-    loginCard.append(credBox, credMsg)
-    loginCard.append(
+    const emailLabel = el('label', 'dsw-login-label', '邮箱 / 手机号')
+    emailLabel.append(emailInput)
+    const passwordLabel = el('label', 'dsw-login-label', '密码')
+    passwordLabel.append(passInput)
+    credBox.append(emailLabel, passwordLabel, rememberWrap, autoLoginBtn, useSavedBtn)
+    credMsg.setAttribute('role', 'status')
+    credMsg.setAttribute('aria-live', 'polite')
+    loginOptions.append(credBox, credMsg)
+    loginOptions.append(
       el(
         'p',
         'dsw-hint',
-        '「用密码自动登录」= 在插件自己的窗口里自动填表提交（页面上下文，避开风控），不必手敲验证码流程之外的东西。' +
+        '「用密码自动登录」会在登录窗口内填表提交；需要验证时请按站点要求完成。' +
           '「用已保存密码重登」= 掉号后一键恢复；密码是本机明文存的，只在勾选后写入，可随时清除。',
       ),
     )
 
+    let latestLoginStatus: StatusPayload | undefined
+    const syncLoginAvailability = (): void => {
+      const status = latestLoginStatus
+      const restricted = hasKnownRestriction({
+        lastCheckError: status?.auth?.lastCheckError ?? undefined,
+        lastVerifiedAt: status?.auth?.lastVerifiedAt ?? undefined,
+        limit: status?.auth?.limitUntilMs ? { untilMs: status.auth.limitUntilMs } : undefined,
+      })
+      const blocked = restricted || !!status?.loginGuard?.cooling
+      const capability = status?.loginCapability
+      const canOpen = capability ? capability.canOpenWindow || !!capability.browser : !!status?.electron
+      for (const btn of [browserBtn, externalBtn, recoverBtn, autoLoginBtn, useSavedBtn]) {
+        btn.disabled = blocked || !!btn.dataset.busy
+      }
+      browserBtn.disabled ||= !canOpen
+      useSavedBtn.disabled ||= !status?.hasSavedCredential
+      useSavedBtn.title = status?.hasSavedCredential
+        ? '用本机已保存的密码登录；访问受限期间不可用'
+        : '本机还没保存密码：先填一次并勾选「记住密码」'
+    }
     const runAutoLogin = async (payload: Record<string, unknown>, btn: HTMLButtonElement): Promise<void> => {
+      btn.dataset.busy = '1'
       btn.disabled = true
       const original = btn.textContent
       btn.textContent = '登录中…'
@@ -774,8 +873,9 @@ function Panel(): any {
       } catch (error: any) {
         credMsg.textContent = `登录失败：${error?.message ?? error}`
       } finally {
-        btn.disabled = false
+        delete btn.dataset.busy
         btn.textContent = original
+        syncLoginAvailability()
       }
     }
 
@@ -797,23 +897,19 @@ function Panel(): any {
     const syncSavedState = async (): Promise<void> => {
       try {
         const light = await api('/status?light=1')
-        // 登录熔断：站点已限制这台机器时，别让用户继续点（每点一次都在加重判定）
+        latestLoginStatus = light
+        syncLoginAvailability()
         const cooling = Boolean(light?.loginGuard?.cooling)
-        for (const btn of [browserBtn, externalBtn, autoLoginBtn, useSavedBtn]) btn.disabled = cooling
         if (cooling) {
           const until = Number(light?.loginGuard?.blockedUntil ?? 0)
           const minutes = until > Date.now() ? Math.max(1, Math.ceil((until - Date.now()) / 60000)) : 0
           credMsg.textContent =
             `登录冷却中（${minutes} 分钟）—— 站点可能已限制这台机器/这个网络` +
             `（常见提示："由于违规次数过多，你的账户已被临时停用"）。` +
-            `冷却期内继续尝试只会加重判定：换网络（手机热点/另一条宽带）或等冷却结束。`
+            `请停止登录尝试，等待服务限制与冷却结束后再复查。`
           return
         }
-        const saved = Boolean(light?.hasSavedCredential)
-        useSavedBtn.disabled = !saved
-        useSavedBtn.title = saved
-          ? '用本机保存的邮箱/密码一键重登（页面上下文自动填表）'
-          : '本机还没保存过密码：先填一次并勾选「记住密码」'
+        // 可用性统一在 syncLoginAvailability 中计算，避免轻量轮询重新启用受限操作。
       } catch {
         useSavedBtn.disabled = true
       }
@@ -942,8 +1038,8 @@ function Panel(): any {
         'p',
         'dsw-hint',
         '💡 「登录新账号」会先清掉上次的浏览器登录态（库里已有的账号不受影响），登录后新账号只入库、不切换当前账号 ——' +
-          '加完在列表里点「切换」即可使用。某个账号标着「需要重新登录」时，用它自己那行上的按钮修 ——' +
-          '那条路不清浏览器登录态，能复用就直接复用。导出/导入会弹系统对话框，自己选位置和文件。',
+          '加完在列表里点「切换」即可使用。访问受限或状态未确认时，先用该行「复查」；' +
+          '明确凭证失效时才用「重登」（会先校验，必要时清理登录态）。导出/导入会弹系统对话框，自己选位置和文件。',
       ),
     )
     const accountsMsg = createMsgNode()
@@ -1139,8 +1235,10 @@ function Panel(): any {
       // 网络类失败（断网 / 超时 / 机器休眠）凭证往往是好的。以前两者共用一个字段，
       // 一次休眠就把整库标成"需要重新登录"，点「重登」还会清掉浏览器登录态 ⇒
       // 用户被迫重敲手机号 + 验证码（2026-09-29 现场，9 个账号同时变红）。
-      if (item.lastVerifyError) title.append(el('span', 'dsw-badge err', '❌ 需要重新登录'))
-      else if (item.lastCheckError) title.append(el('span', 'dsw-badge off', '⚠️ 未能校验（网络）'))
+      const restricted = hasKnownRestriction(item)
+      if (restricted) title.append(el('span', 'dsw-badge off', '⚠️ 访问被拒'))
+      else if (item.lastVerifyError) title.append(el('span', 'dsw-badge err', '❌ 需要重新登录'))
+      else if (item.lastCheckError) title.append(el('span', 'dsw-badge off', '⚠️ 状态未确认'))
       main.append(title)
 
       // 元信息只留"什么时候捕获的 / 上次校验是什么时候"。
@@ -1156,7 +1254,9 @@ function Panel(): any {
       // 为什么这里用「重新登录」而不是让用户自己点「登录新账号」：后者会**先清掉浏览器
       // 登录态**（因为它的目标是加一个*别的*号），而修同一个号正相反 —— 浏览器里可能还
       // 留着登录态，不清就能一打开直接复用，一个密码都不用敲。见宿主 /login/relogin。
-      if (item.lastVerifyError) {
+      if (restricted) {
+        main.append(el('div', 'dsw-account-fix', '服务拒绝访问，凭证已保留。请停止请求、等待限制解除后复查，不要反复重登。'))
+      } else if (item.lastVerifyError) {
         // 只留一行说明（短、留在行内）；修复按钮挪到右侧动作列 ——
         // 原来它独占一整行、又长又占地方（用户反馈：放到 切换/重命名/移除 那一列去）。
         main.append(
@@ -1173,7 +1273,7 @@ function Panel(): any {
           el(
             'div',
             'dsw-account-fix',
-            `⚠️ ${relTime(item.lastCheckError.at)}未能校验（网络问题，账号未必失效）：${item.lastCheckError.message}`,
+            `⚠️ ${relTime(item.lastCheckError.at)}未能确认状态（未判定凭证失效）：${item.lastCheckError.message}`,
           ),
         )
       }
@@ -1181,6 +1281,10 @@ function Panel(): any {
       // 空的时候被 CSS 的 `:empty{display:none}` 收掉，不占位。
       const rowMsg = el('div', 'dsw-rowmsg') as HTMLElement
       rowMsg.dataset.rowMsg = String(item.id)
+      rowMsg.setAttribute('role', 'status')
+      rowMsg.setAttribute('aria-live', 'polite')
+      rowMsg.setAttribute('aria-atomic', 'true')
+      rowMsg.tabIndex = -1
       main.append(rowMsg)
       row.append(main)
 
@@ -1188,7 +1292,32 @@ function Panel(): any {
       // 失效/未校验的账号：「重登」放动作列最前面 —— 它是这行最该点的按钮。
       // 文案从「重新登录」缩成「重登」：动作列现在要放下切换/备注/归组/移除，太长会挤成两行。
       // 0.6.6：网络类失败也给这个按钮 —— 点它**先探活**，能用就直接恢复（不必敲密码）。
-      if (item.lastVerifyError || item.lastCheckError) {
+      if (restricted || item.lastCheckError && !item.lastVerifyError) {
+        const checkBtn = el('button', 'dsw-btn ghost dsw-preset', '复查') as HTMLButtonElement
+        checkBtn.title = '仅做一次只读校验；不会清理凭证或打开登录窗口'
+        checkBtn.addEventListener('click', () => void (async () => {
+          const hadFocus = document.activeElement === checkBtn
+          checkBtn.disabled = true
+          checkBtn.textContent = '复查中…'
+          try {
+            const result = await api('/accounts/refresh', { method: 'POST', body: JSON.stringify({ id: item.id }) })
+            await loadAccounts()
+            await refresh(true)
+            paintRowMsg(item.id, result?.ok === false ? result.error : '复查完成；请查看更新后的账号状态。', result?.ok === false ? 'warn' : 'info')
+          } catch (error: any) {
+            paintRowMsg(item.id, `复查未完成：${error?.message ?? error}`, 'warn')
+          } finally {
+            checkBtn.disabled = false
+            checkBtn.textContent = '复查'
+            // 列表重建后原按钮已移除；只在焦点确实丢失时移至本行结果，不打断用户的新操作。
+            if (hadFocus && (document.activeElement === document.body || document.activeElement === checkBtn)) {
+              const target = checkBtn.isConnected ? checkBtn : accountsList.querySelector<HTMLElement>(`.dsw-rowmsg[data-row-msg="${item.id}"]`)
+              target?.focus({ preventScroll: true })
+            }
+          }
+        })())
+        actions.append(checkBtn)
+      } else if (item.lastVerifyError) {
         const reloginBtn = el('button', 'dsw-btn dsw-preset', '重登') as HTMLButtonElement
         reloginBtn.title =
           '点一下会先做一次只读校验：凭证还能用就立刻恢复（不打开浏览器、不用敲密码）；' +
@@ -1431,17 +1560,15 @@ function Panel(): any {
           accountsMsg.textContent = `刷新失败：${result?.error ?? '未知原因'}`
           return
         }
-        const failed = Number(result?.failed ?? 0)
-        // 汇总必须分开说（0.6.6）：把"网络没通"也叫"需要重登"会把人骗去重敲一遍密码。
+        // 身份校验通过与访问受限可能同时成立，不能汇总成「全部正常」。
         const authFailed = Number(result?.authFailed ?? 0)
         const transportFailed = Number(result?.transportFailed ?? 0)
-        const summary = [`${Number(result?.passed ?? 0)} 个正常`]
+        const restricted = Number(result?.restricted ?? 0)
+        const summary = [`${Number(result?.passed ?? 0)} 个身份校验通过`]
         if (authFailed > 0) summary.push(`${authFailed} 个登录态已失效（需要重登）`)
         if (transportFailed > 0) summary.push(`${transportFailed} 个网络没通、未能校验（账号未必失效）`)
-        if (failed === 0) summary.length = 0
-        accountsMsg.textContent = failed > 0
-          ? `已校验 ${result?.checked ?? 0} 个账号：${summary.join('、')}。`
-          : `已校验 ${result?.checked ?? 0} 个账号：全部正常。`
+        if (restricted > 0) summary.push(`⚠️ ${restricted} 个访问受限（请等待解除后复查，不要反复重登）`)
+        accountsMsg.textContent = `已校验 ${result?.checked ?? 0} 个账号：${summary.join('、')}。`
       } catch (error: any) {
         accountsMsg.textContent = `刷新失败：${error?.message ?? error}`
       } finally {
@@ -1760,15 +1887,36 @@ function Panel(): any {
         renderContextStatus?.(String(cfg.contextMode), cfg.contextChain)
       }
 
-      badge.textContent = loggedIn ? (status.auth.unverified ? '❔ 已捕获（未校验）' : '✅ 已登录') : '⚪ 未登录'
-      badge.className = `dsw-badge ${loggedIn ? (status.auth.unverified ? 'off' : 'on') : 'off'}`
-      if (loggedIn && !status.auth.unverified) {
-        const valid = status.validation
-        if (valid && !valid.ok) {
-          badge.textContent = '❌ 登录态校验失败'
-          badge.className = 'dsw-badge err'
-        }
-      }
+      latestLoginStatus = status
+      const verified = status.auth?.lastVerifiedAt ?? ''
+      const check = status.auth?.lastCheckError
+      const verify = status.auth?.lastVerifyError
+      const restricted = hasKnownRestriction({
+        lastCheckError: check ?? undefined,
+        lastVerifiedAt: verified,
+        limit: status.auth?.limitUntilMs ? { untilMs: status.auth.limitUntilMs } : undefined,
+      })
+      const failureKind = restricted ? 'restricted'
+        : verify && verify.at >= verified && checkErrorKind(verify.message) === 'auth' ? 'auth'
+          : status.validation && !status.validation.ok ? status.validation.errorKind ?? checkErrorKind(status.validation.error)
+            : check && check.at >= verified ? checkErrorKind(check.message) : undefined
+      const cooling = !!status.loginGuard?.cooling
+      const label = !loggedIn ? '⚪ 未登录' : failureKind === 'restricted' ? '⚠️ 访问被拒'
+        : failureKind === 'auth' ? '❌ 需要重新登录' : failureKind ? '⚠️ 状态未确认'
+          : status.auth.unverified ? '❔ 已捕获（未校验）' : '✅ 已登录'
+      badge.textContent = label
+      badge.className = `dsw-badge ${failureKind === 'auth' ? 'err' : loggedIn && !failureKind && !status.auth.unverified ? 'on' : 'off'}`
+      statusHeading.textContent = cooling ? '登录冷却中' : label
+      statusSummary.className = `dsw-status-summary${failureKind === 'auth' ? ' err' : failureKind || cooling ? ' warn' : ''}`
+      statusNext.textContent = cooling ? '请停止登录尝试，等待服务限制与冷却结束后复查。'
+        : !loggedIn ? '尚未保存登录凭证。选择浏览器窗口登录，或展开其他登录与恢复方式。'
+          : failureKind === 'restricted' ? '服务拒绝访问，凭证已保留。已停用本页登录操作；请停止请求、等待限制解除后刷新状态，不要反复重登。'
+            : failureKind === 'auth' ? '已确认凭证失效。请到账号库点「重登」；不要把访问受限当作凭证过期。'
+              : failureKind ? '暂时无法确认连接，未判定凭证失效。请检查网络后刷新状态，无需反复登录。'
+                : status.auth.unverified ? '凭证已捕获，但尚未通过校验。点「刷新状态」只读检查。'
+                  : '已保存登录凭证。需要时点「刷新状态」只读复查；不会自动打开登录窗口。'
+      browserBtn.classList.toggle('ghost', loggedIn)
+      refreshBtn.classList.toggle('ghost', !loggedIn)
 
       const rows: [string, string][] = []
       activeLimitUntilMs = Number.isFinite(status.auth?.limitUntilMs) ? Number(status.auth?.limitUntilMs) : null
@@ -1801,13 +1949,28 @@ function Panel(): any {
         ])
         rows.push(['指纹头', status.auth.hasFingerprint ? '✅ 已捕获' : '未捕获（不影响请求）'])
         rows.push(['token 长度', `${status.auth.tokenLength ?? 0} 字符`])
-        if (status.validation) rows.push(['服务端校验', status.validation.ok ? '通过' : `失败：${status.validation.error ?? ''}`])
+        if (status.validation) {
+          const validationLabel =
+            status.validation.errorKind === 'auth'
+              ? '❌ 凭证失效'
+              : status.validation.errorKind === 'restricted'
+                ? '⚠️ 服务拒绝访问（不判凭证失效）'
+                : '⚠️ 暂未确认（不判凭证失效）'
+          rows.push([
+            '服务端校验',
+            status.validation.ok
+              ? '通过'
+              : `${validationLabel}：${status.validation.error ?? '未知原因'}。${status.validation.errorKind === 'auth' ? '请到账号库重新登录。' : '稍后点「刷新状态」复查，不要反复重登。'}`,
+          ])
+        }
 
         // 主动探活（后台定时做的，与上面这次"按需校验"是两件事）：
         // 目的就是**在任务跑到一半之前**发现登录态失效。
         const verifiedAt = status.auth?.lastVerifiedAt
         const verifyError = status.auth?.lastVerifyError
-        if (verifyError) {
+        if (check && check.at >= (verifiedAt ?? '')) {
+          rows.push(['最近校验问题', `${relTime(check.at)}：${check.message}（未判定凭证失效）`])
+        } else if (verifyError) {
           rows.push([
             '登录态探活',
             `❌ ${relTime(verifyError.at)}失败：${verifyError.message}（可能已过期，建议重新登录）`,
@@ -1886,7 +2049,6 @@ function Panel(): any {
       }
       renderKv(rows)
 
-      if (!browserBtn.dataset.busy) browserBtn.disabled = false
       if (capability) {
         browserBtn.textContent = capability.canOpenWindow ? '浏览器窗口登录' : capability.browser ? `用 ${capability.browser} 登录` : '浏览器窗口登录'
         browserBtn.disabled = !capability.canOpenWindow && !capability.browser
@@ -1900,6 +2062,8 @@ function Panel(): any {
         browserBtn.textContent = windowOpen ? '登录窗口已打开' : '浏览器窗口登录'
         browserBtn.title = electron ? '' : '当前宿主无法开窗：请用「用我的默认浏览器登录」+ 手动粘贴 Token'
       }
+
+      syncLoginAvailability()
 
       // 账号卡：显示当前账号 + 退出按钮可用性
       accountLine.textContent = ''
@@ -3631,7 +3795,17 @@ function Panel(): any {
       })()
     })
 
-    refreshBtn.addEventListener('click', () => void refresh(false))
+    refreshBtn.addEventListener('click', () => void (async () => {
+      refreshBtn.disabled = true
+      refreshBtn.textContent = '校验中…'
+      refreshBtn.setAttribute('aria-busy', 'true')
+      try { await refresh(false) }
+      finally {
+        refreshBtn.disabled = false
+        refreshBtn.textContent = '刷新状态'
+        refreshBtn.removeAttribute('aria-busy')
+      }
+    })())
 
     root.append(page)
     void refresh(false)

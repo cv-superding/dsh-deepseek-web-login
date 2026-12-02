@@ -128,6 +128,8 @@ DSH's usage-stats page on the free web channel — 10.4M tokens / 164 calls in a
 
 ## Quick start
 
+The Node.js engine declared in this project's `package.json` is `^22.18.0 || >=24.11.0`. This is the project's package requirement; it does not imply compatibility with DSH versions that are not listed here.
+
 ```bash
 # A: from the release tarball (recommended, no build step)
 dsh plugin --profile desktop add ./dsh-deepseek-web-login-0.1.3.tgz
@@ -353,13 +355,25 @@ it immediately with no password at all.
 **An account already known to be dead will not have requests sent for it.** A failing probe writes
 the reason onto the account record, and since 0.1.80 the adapter **reads that record before sending
 anything**: if the failure is an **authorization** one (`Authorization Failed` / `invalid token` /
-`HTTP 401·403`), it returns "this account's login state is invalid (…), the request was not sent"
+`HTTP 401`, or an `HTTP 403` whose response body explicitly says the credential is invalid), it returns "this account's login state is invalid (…), the request was not sent"
 instead of burning a whole round. Before this, the probe's verdict was used **for display only**
 (red flag + log) — a token declared dead at 22:42 was still used at 22:50 to retry the upload of
 14 images one by one.
-⚠️ **Network failures (offline, timeouts, 5xx, 429) never block** — the credentials are fine there,
-and blocking on them would lock a healthy account out. So if an account is blocked but you are sure
-it still works, run **"verify all"** once (read-only probe, zero quota) to clear the flag.
+⚠️ **An HTTP 403 by itself does not mean the credential is invalid.** It defaults to access denied;
+only explicit invalid-credential evidence in the response body makes it an authorization failure.
+Access-denied responses, network failures, timeouts, 5xx, 429, and inconclusive checks are not
+marked as "needs re-login" and do not trigger a login flow or authentication retry. The account
+list distinguishes **"access denied"** from **"status unconfirmed"**. Stop repeated requests and
+login attempts; once the service restriction has been lifted, use **Recheck** on that account.
+A successful identity-only probe does not necessarily mean request access is restored, so a known
+restriction stays visible until it is explicitly cleared.
+
+**401/403 handling:** after a request reports an explicit authentication failure, the plugin first
+runs a read-only login-state check. It marks an account **"needs re-login"** only when the check
+confirms invalid credentials. A successful check clears stale failure state; network errors,
+access-denied responses, and other inconclusive results are recorded as unconfirmed without
+locking the account. Late check results cannot overwrite refreshed credentials or resurrect a
+removed account.
 
 ⚠️ The exception is an account that is **already flagged as failed**: there the browser session is
 cleared first, because that session is exactly what went bad — reusing it would capture the same
@@ -458,6 +472,17 @@ node tests/check-account-groups.mjs # account groups (storage tolerance / CRUD /
 node tests/check-accounts-view.mjs  # /accounts sections must carry renderable views (title must not fall back to the id)
 node tests/check-login-fresh.mjs    # optional login-state wipe before sign-in (profile + partition, idempotent)
 ```
+
+### Offline build and regression checks
+
+```bash
+npm ci
+node scripts/build.mjs
+node scripts/test-offline.mjs
+node tests/check-bundle.mjs
+```
+
+`node scripts/test-offline.mjs` isolates local data in a temporary `DSH_HOME` and skips browser-starting cases by default. It does not use a DeepSeek login session or run the `probe-*.mjs` live probes. Live diagnostic scripts such as `node tests/probe-live.mjs` require a real signed-in session and contact the service; they are not part of offline regression.
 
 Two assertions are frozen from a real incident: a tool call containing an unescaped Windows path once failed
 to parse and leaked into the answer as text. It must now parse, with the path restored verbatim.

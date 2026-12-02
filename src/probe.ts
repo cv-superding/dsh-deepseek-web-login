@@ -15,11 +15,12 @@
  *
  * ⚠️ 更正（2026-09-12 实测）：本文档原先写"受限期间探不出限制状态"，**这是错的**。
  * `users/current` 的响应体里就带着 `chat: { is_muted, mute_until }` —— 受限期间这个字段是有效的，
- * 所以理论上探活**能**提前发现限制（目前尚未接上：限制状态仍由生成失败时的
- * `mute_until` 记入 accounts 的 limit 字段，见 webapi.ts 的 muteUntilMs）。
+ * 探活会把明确的限制状态写回账号记录；无解除时间时也保留受限提示，
+ * 缺少 chat 字段不视为限制已解除。
  */
-import { describeError, hasUsableAuth, isAuthFailureMessage, staleAuthRecord, type WebAuth } from './auth.ts'
-import { listAccounts, updateAccount } from './accounts.ts'
+import { describeError, hasUsableAuth, staleAuthRecord, type WebAuth } from './auth.ts'
+import { listAccounts, readAccount, updateAccount } from './accounts.ts'
+import { checkErrorKind, restrictionCheckError } from './auth-status.ts'
 import { validateAuth } from './webapi.ts'
 
 export interface ProbeOutcome {
@@ -28,7 +29,8 @@ export interface ProbeOutcome {
   error?: string
   /**
    * 失败属于哪一类（仅失败时有值）：
-   * - `auth`：授权失效（token 无效 / 过期 / 401 / 403）⇒ 这个号确实要重新登录；
+   * - `auth`：授权失效（token 明确无效 / 过期 / 401）⇒ 这个号确实要重新登录；
+   * - `restricted`：访问受限（403 没有明确凭证失效证据）⇒ 等待服务限制解除，不反复重登；
    * - `transport`：网络类（断网、超时、5xx、网络挂起）⇒ 凭证可能是好的，别当它死了。
    *
    * 🔴 分类必须在**写入点**就做完（0.6.6，2026-09-29）：以前两者都写进 `lastVerifyError`，
@@ -36,7 +38,7 @@ export interface ProbeOutcome {
    * `net::ERR_NETWORK_IO_SUSPENDED`）就让 9 个账号同时变红，点「重登」还被清掉登录态、
    * 被迫重敲手机号 + 验证码。
    */
-  errorKind?: 'auth' | 'transport'
+  errorKind?: 'auth' | 'restricted' | 'transport'
   /** 探活成功时顺带带回来的账号身份（用来补全显示名，见下面的写回）。 */
   user?: { id?: string; display?: string }
   /** F1（0.2.0）：顺带带回来的限流状态（users/current 的 chat.is_muted / mute_until）。 */
@@ -86,17 +88,18 @@ export async function probeOnce(
           ok: false,
           at,
           error: result.error ?? '校验未通过',
-          errorKind: isAuthFailureMessage(result.error) ? 'auth' : 'transport',
+          errorKind: result.errorKind ?? checkErrorKind(result.error),
         }
   } catch (error: any) {
     // ⚠️ 用 describeError 而不是 error.message：只留最外层会得到一句 "fetch failed"，
     // 把真正的原因（`net::ERR_NETWORK_IO_SUSPENDED` / `getaddrinfo ENOTFOUND` / `ECONNREFUSED`）
     // 丢掉 —— 而这几类的处置方式完全不同（2026-09-29 现场，见 auth.ts 的 describeError 注释）。
     const message = describeError(error)
-    outcome = { ok: false, at, error: message, errorKind: isAuthFailureMessage(message) ? 'auth' : 'transport' }
+    outcome = { ok: false, at, error: message, errorKind: checkErrorKind(message) }
   }
 
-  if (target) {
+  const currentTarget = target ? readAccount(target.id) : undefined
+  if (target && currentTarget?.token === auth.token) {
     if (outcome.ok) {
       // 成功：记录时间、并**清掉**上一次的失败（`undefined` 会被规范化为"字段不存在"）。
       //
@@ -112,13 +115,13 @@ export async function probeOnce(
       const patch: Record<string, unknown> = {
         lastVerifiedAt: at,
         lastVerifyError: undefined,
-        // 两个失败标记一起清：留着一个旧的「网络未能校验」会让人以为现在还连不上。
-        lastCheckError: undefined,
+        // 身份有效不等于限制解除；缺少 chat 字段时不能洗掉已知限制。
+        lastCheckError: restrictionCheckError(currentTarget.lastCheckError, outcome.limit, at),
         unverified: false,
       }
       // F1（0.2.0）：探活顺手把限流状态写回 —— 「被限到 X」提前出现在账号徽章上，
       // 而不是等生成请求撞 muted 才知道；is_muted=false 时**清掉**旧标记（提前看见解除）。
-      // muted=true 但服务端没给解除时间时不写：没有可展示的，写成 untilMs:0 徽章也不亮。
+      // 无解除时间时不造倒计时；受限结论由上面的 lastCheckError 保留。
       if (outcome.limit) {
         patch.limit =
           outcome.limit.muted && outcome.limit.untilMs
@@ -143,7 +146,12 @@ export async function probeOnce(
         target.id,
         outcome.errorKind === 'auth'
           ? ({ lastVerifyError: failure, lastCheckError: undefined } as any)
-          : ({ lastCheckError: failure } as any),
+          : ({
+              // 一次网络失败没有证明先前的访问限制已解除。
+              lastCheckError: outcome.errorKind === 'transport'
+                ? restrictionCheckError(currentTarget.lastCheckError, undefined, at) ?? failure
+                : failure,
+            } as any),
       )
     }
   }
@@ -156,17 +164,19 @@ export async function probeOnce(
     const tail =
       outcome.errorKind === 'auth'
         ? '授权已失效，建议重新登录'
-        : '网络类问题（凭证未判定失效，网络恢复后再试）'
+        : outcome.errorKind === 'restricted'
+          ? '访问受限（保留登录态，请等待服务限制解除，不要反复重登）'
+          : '网络类问题（凭证未判定失效，网络恢复后再试）'
     logger?.warn?.(`deepseek-web: 登录态探活失败 —— ${outcome.error}（${tail}）`)
   }
   return outcome
 }
 
 /** 「点重登」接下来该走哪条路。 */
-export type ReloginPlan = 'already-valid' | 'network' | 'fresh-login'
+export type ReloginPlan = 'already-valid' | 'network' | 'restricted' | 'fresh-login'
 
 /**
- * 重登的三态判据（纯函数，便于单测）。
+ * 重登的分类判据（纯函数，便于单测）。
  *
  * 为什么需要它（2026-09-29 用户申诉：「不能一键重登吗？点了又让我重输账号密码」）：
  * 旧实现一进门就 `const stale = !!target.lastVerifyError` —— 只要失败过就**先清掉
@@ -176,11 +186,14 @@ export type ReloginPlan = 'already-valid' | 'network' | 'fresh-login'
  *
  * - `already-valid`：探活通过 ⇒ 什么都不用做（标记已由 probeOnce 清掉），**一键结束**；
  * - `network`：网络类失败 ⇒ 不清登录态、不开浏览器，只让用户等网络恢复（此时重登必然是白敲）；
+ * - `restricted`：服务端拒绝访问但没确认凭证失效 ⇒ 不清登录态、不打开登录窗口，避免无效重试；
  * - `fresh-login`：授权类失败（或压根探不了）⇒ 走原流程：清登录态 + 手动登录一次。
  */
 export function planRelogin(probe: ProbeOutcome | undefined): ReloginPlan {
+  if (probe?.limit?.muted) return 'restricted'
   if (probe?.ok) return 'already-valid'
   if (probe?.errorKind === 'transport') return 'network'
+  if (probe?.errorKind === 'restricted') return 'restricted'
   return 'fresh-login'
 }
 

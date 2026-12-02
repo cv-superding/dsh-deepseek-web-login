@@ -96,7 +96,7 @@ test('三张卡都用自动醒目节点（且 append 的是 .node）', () => {
 })
 
 test('关键徽章带 emoji（能用 / 要修 / 被限 一眼可分）', () => {
-  for (const marker of ['✅ 当前', '❔ 未校验', '⏳ 受限至', '❌ 需要重新登录', '❌ 登录态校验失败']) {
+  for (const marker of ['✅ 当前', '❔ 未校验', '⏳ 受限至', '❌ 需要重新登录', '⚠️ 访问被拒', '⚠️ 状态未确认']) {
     assert.ok(CLIENT.includes(marker), `缺少徽章标记 ${marker}`)
   }
   assert.ok(COOKIES.includes('⚠️ 未记录'), 'cookie 未记录那条要带 ⚠️')

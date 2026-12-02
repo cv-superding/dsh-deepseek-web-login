@@ -21,6 +21,7 @@ const HOME = mkdtempSync(join(tmpdir(), 'dswl-stalea-'))
 process.env.DSH_HOME = HOME
 
 const { isAuthFailureMessage, staleAuthRecord } = await import('../src/auth.ts')
+const { httpErrorCode } = await import('../src/auth.ts')
 const { staleAuthMessage } = await import('../src/probe.ts')
 const { accountsDir, updateAccount, upsertAccount } = await import('../src/accounts.ts')
 const { createAdapter } = await import('../src/adapter.ts')
@@ -103,16 +104,26 @@ async function runAdapter({ token = TOKEN } = {}) {
 
 // ── 1) 失败串的分类：授权类才拦 ──────────────────────────────────────────
 
-await test('授权类失败串：英文 / 状态码 / 中文 三种形态都认得', () => {
+await test('授权类失败串：英文 / HTTP 401 / 中文都认得，单独 HTTP 403 不认', () => {
   assert.equal(isAuthFailureMessage('Authorization Failed (invalid token)'), true)
   assert.equal(isAuthFailureMessage('users/current HTTP 401'), true)
-  assert.equal(isAuthFailureMessage('users/current HTTP 403'), true)
+  assert.equal(isAuthFailureMessage('users/current HTTP 403'), false)
+  assert.equal(isAuthFailureMessage('HTTP 403: invalid token'), true, '403 响应明确说明 token 无效时仍可判为授权问题')
+  assert.equal(isAuthFailureMessage('HTTP 403: user is muted'), false, '账号限制不能误判成凭证失效')
   assert.equal(
     isAuthFailureMessage('DeepSeek 网页授权失败：Authorization Failed —— 登录态已过期或无效，请到…重新登录'),
     true,
   )
   assert.equal(isAuthFailureMessage('登录态无效，请重新登录'), true)
   assert.equal(isAuthFailureMessage('登录状态已失效'), true)
+})
+
+await test('HTTP 403 默认停止为访问拒绝；仅响应体明确表明凭证无效时才归 AUTH', () => {
+  assert.equal(httpErrorCode(401), 'AUTH')
+  assert.equal(httpErrorCode(403), 'ACCESS_DENIED')
+  assert.equal(httpErrorCode(403, 'Forbidden'), 'ACCESS_DENIED')
+  assert.equal(httpErrorCode(403, 'user is muted'), 'ACCESS_DENIED')
+  assert.equal(httpErrorCode(403, 'invalid token'), 'AUTH')
 })
 
 await test('🔴 网络类失败串必须**不**认（认了 = 一次断网锁死健康账号）', () => {
@@ -123,7 +134,7 @@ await test('🔴 网络类失败串必须**不**认（认了 = 一次断网锁�
   assert.equal(isAuthFailureMessage('connect ECONNREFUSED 127.0.0.1:7897'), false)
 })
 
-await test('裸数字不算授权失败（只认 HTTP 401/403 这个形态）', () => {
+await test('裸数字不算授权失败（只认 HTTP 401 这个形态）', () => {
   assert.equal(isAuthFailureMessage('重试 403 次后放弃'), false)
   assert.equal(isAuthFailureMessage('已发出 401 个请求'), false)
   assert.equal(isAuthFailureMessage(''), false)

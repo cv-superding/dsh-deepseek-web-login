@@ -13,6 +13,8 @@
  */
 import { existsSync } from 'node:fs'
 import type { CookieMeta } from './cookies.ts'
+import { isAuthFailureMessage } from './auth-status.ts'
+export { isAuthFailureMessage } from './auth-status.ts'
 import {
   activeAccount,
   clearActiveAccount,
@@ -206,20 +208,12 @@ export function hasUsableAuth(auth: WebAuth | undefined): auth is WebAuth {
  *
  * 实测会出现的几种失败串（见 probe.ts / index.ts 的写入点）：
  *  · `Authorization Failed (invalid token)`（401 响应体）
- *  · `users/current HTTP 401` / `HTTP 403`
+ *  · `users/current HTTP 401`（403 需明确的凭证失效原因，不能只看状态码）
  *  · `DeepSeek 网页授权失败：… —— 登录态已过期或无效，请…重新登录`
  * 反例（**必须放行**）：`fetch failed`、`The operation was aborted due to timeout`、
  * `users/current HTTP 500`、`users/current HTTP 429`。
  */
-export function isAuthFailureMessage(message: unknown): boolean {
-  const text = String(message ?? '')
-  if (!text) return false
-  if (/authorization failed|invalid token|unauthori[sz]ed/i.test(text)) return true
-  if (/授权失败/.test(text)) return true
-  if (/登录(态|状态)?[^。；;]{0,8}(过期|失效|无效)/.test(text)) return true
-  // 明确的状态码形态：只认 "HTTP 401/403"，不认裸数字（免得把端口号之类认成授权失败）
-  return /HTTP\s*40[13]\b/i.test(text)
-}
+// 实现在 auth-status.ts；这里保留导出以兼容现有调用方。
 
 /**
  * 把错误（含 `cause` 链）串成一条**能看出原因**的说明。
@@ -363,8 +357,10 @@ export class AdapterLlmError extends Error {
 }
 
 /** 把 HTTP 状态映射为稳定错误码（对齐 dsh-llm 默认可重试码表：SERVER/RATE_LIMIT/TIMEOUT/TRANSPORT）。 */
-export function httpErrorCode(status: number): string {
-  if (status === 401 || status === 403) return 'AUTH'
+export function httpErrorCode(status: number, body = ''): string {
+  if (status === 401) return 'AUTH'
+  // ACCESS_DENIED 不在重试码表中，也不参与 AUTH 换号/自动重登。
+  if (status === 403) return isAuthFailureMessage(`HTTP 403: ${body}`) ? 'AUTH' : 'ACCESS_DENIED'
   if (status === 429) return 'RATE_LIMIT'
   if (status === 402) return 'QUOTA'
   if (status >= 500) return 'SERVER'

@@ -109,6 +109,39 @@ test('🔴 网页版按钮必须打开**传输层**分区（不是登录用的 b
   assert.ok(route.includes('shutdownBrowserTransport'), '必须先关掉无头传输，否则 URL 会被转发给无头实例（用户看不到）')
 })
 
+test('一级/账号二级页签有双向 ARIA 关联、单一 Tab 停靠点与方向键', () => {
+  for (const group of ['panes', 'acctPanes']) {
+    assert.ok(source.includes(`btn.setAttribute('aria-controls', ${group}[key].id)`))
+    assert.ok(source.includes(`${group}[key].setAttribute('aria-labelledby', btn.id)`))
+  }
+  for (const group of ['tabButtons', 'acctButtons']) assert.ok(source.includes(`${group}[each].tabIndex = on ? 0 : -1`))
+  for (const key of ['Home', 'End', 'ArrowRight', 'ArrowLeft']) assert.ok(source.includes(`event.key === '${key}'`))
+  assert.ok(source.includes('tabKey(event, TAB_KEYS, key, selectTab)'))
+  assert.ok(source.includes('tabKey(event, ACCT_KEYS, key, selectAcctTab)'))
+})
+
+test('复查只提交本行 id，结果可播报，重建列表后不丢焦点', () => {
+  const start = source.indexOf("const checkBtn = el('button'")
+  const end = source.indexOf('} else if (item.lastVerifyError)', start)
+  assert.ok(start > 0 && end > start)
+  const check = source.slice(start, end)
+  assert.ok(check.includes("api('/accounts/refresh', { method: 'POST', body: JSON.stringify({ id: item.id }) })"))
+  assert.ok(check.indexOf('await loadAccounts()') < check.indexOf('paintRowMsg(item.id'))
+  assert.ok(check.includes('document.activeElement === document.body'))
+  assert.ok(check.includes('target?.focus({ preventScroll: true })'))
+  assert.ok(source.includes("rowMsg.setAttribute('aria-live', 'polite')"))
+  assert.ok(source.includes('rowMsg.tabIndex = -1'))
+})
+
+test('访问受限不汇总为全部正常；输入有可见标签和提示播报', () => {
+  assert.ok(source.includes('Number(result?.restricted ?? 0)'))
+  assert.ok(source.includes('个身份校验通过'))
+  assert.ok(!source.includes('个账号：全部正常。'))
+  assert.ok(source.includes("el('label', 'dsw-login-label', '邮箱 / 手机号')"))
+  assert.ok(source.includes("el('label', 'dsw-login-label', '密码')"))
+  assert.ok(source.includes("credMsg.setAttribute('aria-live', 'polite')"))
+})
+
 if (failures.length) {
   for (const f of failures) console.log('  ' + f)
   console.log(`\n通过 ${passed} 项，失败 ${failures.length} 项`)

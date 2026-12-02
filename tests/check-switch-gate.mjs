@@ -68,6 +68,10 @@ test('网络类失败 ⇒ 放行但提示（warn）—— 本次事故命中的�
   assert.notEqual(switchGateFromProbe(NET_FAIL), 'relogin')
 })
 
+test('403 访问拒绝 ⇒ 只提示，不作为凭证失效拦截', () => {
+  assert.equal(switchGateFromProbe({ ok: false, at: 'x', error: 'HTTP 403: Forbidden', errorKind: 'restricted' }), 'warn')
+})
+
 test('探活通过 ⇒ 直接切（ok）', () => {
   assert.equal(switchGateFromProbe(OK), 'ok')
 })
