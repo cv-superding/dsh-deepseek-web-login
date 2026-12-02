@@ -2,7 +2,7 @@
 
 <img src="docs/assets/banner-dsh-deepseek-web-login.jpg" alt="dsh-deepseek-web-login — drive DSH agents with a chat.deepseek.com web login" width="900">
 
-[中文](README.md) · [**English**](README.en.md)
+[中文](README.md) · [**English**](README.en.md) · [Español](README.es.md)
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-263146?style=flat-square&labelColor=0b1220)](LICENSE)
 [![DSH Plugin](https://img.shields.io/badge/DSH-plugin-4f46e5?style=flat-square&labelColor=0b1220)](https://github.com/deepseek-ai/deepseek-harness)
