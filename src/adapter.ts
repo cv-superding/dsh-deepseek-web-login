@@ -434,8 +434,8 @@ export interface AdapterConfig {
   /**
    * 最小间隔的**下限**（毫秒，默认 2000）。
    *
-   * 实际等待时间在 [minRequestIntervalMs, maxRequestIntervalMs] 之间**随机**取值，
-   * 按上一次调用的**结束**时刻计算。随机区间的意义：固定间隔方差≈0，是明显的「定时器特征」。
+   * 实际等待时间在 [minRequestIntervalMs, maxRequestIntervalMs] 之间取值，
+   * 按上一次调用的**结束**时刻计算。上下限相等时即为固定间隔。
    */
   minRequestIntervalMs?: number
   /** 最小间隔的**上限**（毫秒，默认 4000）；与下限相等即退化为固定间隔。 */
@@ -472,12 +472,9 @@ export interface AdapterDeps {
    */
   readImage?: (ref: any, signal?: AbortSignal) => Promise<{ data: Uint8Array; mediaType?: string; name?: string }>
   /**
-   * 每次模型调用的结果上报（成功/失败、耗时、错误码、受限解除时间）。
+   * 每次模型调用的结果上报（成功/失败、耗时、错误码、账号限制观察期限）。
    *
-   * 宿主用它做两件事，所以只留**一个**钩子而不是两个：
-   *  1. 把 `mutedUntilMs` 记到账号上 → 设置页显示"限制还剩多久"；
-   *  2. 写本地调用台账 → 看请求密度与失败分类（判断节流是否真的有效）。
-   * 上报失败不得影响调用本身（宿主内部自己吞异常）。
+   * 宿主用它记录账号限制状态与本地调用台账；上报失败不得影响调用本身。
    */
   noteCall?: (info: {
     /** 调用用途（chat / session-title / compaction…）。 */
@@ -486,7 +483,7 @@ export interface AdapterDeps {
     ms: number
     code?: string
     message?: string
-    /** 账号级限制的解除时间（仅 user is muted）。 */
+    /** 服务端限制时间或缺少该时间时的本地观察期限。 */
     mutedUntilMs?: number
     /** 是否属于"限流"（发太频繁）而非"账号被限制"。 */
     throttled?: boolean
@@ -513,6 +510,8 @@ export interface AdapterDeps {
    * 结果随 noteCall 回传，避免请求飞行途中切号导致记错账号。
    */
   currentAccountId?: () => string | undefined
+  /** 返回当前账号记录的限制期限；仍处于限制窗口时，适配器不发请求。 */
+  getRestrictionUntilMs?: () => number | undefined
   /** 注入自定义流函数（单测用假流验证自动续写）；缺省用 streamWebCompletion。 */
   streamCompletion?: (auth: WebAuth, params: any) => AsyncGenerator<any>
   /**
@@ -541,15 +540,8 @@ export interface AdapterDeps {
    * 钩子自己吞异常：换号失败最多是这一轮不换，绝不能让请求失败。
    */
   maybeAutoSwitch?: () => Promise<void>
-  /**
-   * 当前账号被限时问宿主：「换个账号还能不能接着干」——
-   * 原样转给 webapi 的 `CompletionParams.canFailover`，由它决定失败时给长退避还是短退避。
-   * 适配器刻意不自己判断：账号库长什么样只有宿主知道。
-   *
-   * `kind` 是**这次失败的成因**（'muted' 封禁 / 'throttled' 限流）—— 两条路径"能不能换"的
-   * 判据不一样（限流那条还受窗口与冷却约束），所以要把成因传下去，不能只用一个布尔概括。
-   */
-  canFailover?: (kind?: 'muted' | 'throttled' | 'auth') => boolean
+  /** 明确 AUTH 失败时，宿主可按用户设置判断是否存在可用切换账号。 */
+  canFailover?: (kind?: 'auth') => boolean
 }
 
 function modelInfoFor(provider: string, spec: ModelSpec, requestedId?: string) {
@@ -1198,6 +1190,21 @@ export function createAdapter(deps: AdapterDeps) {
       throw new AdapterLlmError(
         '尚未登录 DeepSeek 网页版：请在「设置 → DeepSeek 网页登录」里用浏览器窗口登录，或手动粘贴 userToken。',
         'MISSING_CREDENTIAL',
+      )
+    }
+    // A previously observed account restriction is a local stop condition, not a reason to rotate.
+    let restrictionUntilMs: number | undefined
+    try {
+      restrictionUntilMs = deps.getRestrictionUntilMs?.()
+    } catch (cause) {
+      throw new AdapterLlmError('无法读取当前账号的限制状态，本次请求未发送。请检查本地账号库后再试。', 'PROVIDER_ERROR', { cause })
+    }
+    if (Number.isFinite(restrictionUntilMs) && Number(restrictionUntilMs) > Date.now()) {
+      const when = new Date(Number(restrictionUntilMs)).toLocaleString('zh-CN', { hour12: false })
+      throw new AdapterLlmError(
+        `当前账号此前收到服务端限制，本次请求未发送（本地限制记录至 ${when}；不代表服务端解除时间）。请遵循服务方提示。`,
+        'ACCOUNT_RESTRICTED',
+        { mutedUntilMs: Number(restrictionUntilMs) },
       )
     }
     // 0.1.80：已知**授权失效**的账号，请求根本不发。

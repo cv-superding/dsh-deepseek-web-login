@@ -1,13 +1,11 @@
 /**
- * 本地调用台账 —— 记「每次调用发生了什么」，用来看**请求密度**与**失败分类**。
+ * 本地调用台账 —— 记录调用间隔与失败分类，用于排查本机请求控制和网络问题。
  *
- * 为什么要它（2026-09-12，借鉴 workbuddy-switch 的用量统计）：
- * 插件里已经有"请求节流"（串行 + 随机间隔），但**没有任何东西能证明它是否有效**。
- * 判断账号会不会被限流，靠感觉不行 —— 要看两个可量化的东西：
- *  1. **相邻调用的间隔分布**（p50 / p90 / 最短）：固定间隔的方差≈0 是"定时器特征"，
- *     真实节奏应该有抖动；最短间隔尤其说明问题 —— 它直接对应"有没有连环请求"。
- *  2. **失败分类**：限流 / 账号被限制 / 鉴权失效 / 网络错误，各自占比多少。
- *     只看到"失败了"没用，要知道是哪一类才谈得上对策。
+ * 每日记录的元信息包括：
+ *  1. **相邻调用的间隔分布**（p50 / p90 / 最短），帮助发现本地意外重叠或异常密集的请求；
+ *  2. **失败分类**（限流 / 账号限制 / 鉴权 / 网络），帮助区分插件侧与服务端返回的问题。
+ *
+ * 这些统计不代表服务端判定依据，也不能用于推导安全间隔。
  *
  * 存储：`<DSH_HOME>/web-login/ledger/YYYY-MM-DD.jsonl`（按天分文件，只保留近 N 天）。
  * 刻意用 JSONL 追加：崩溃最多丢最后一行，不需要读-改-写整个文件。
@@ -33,7 +31,7 @@ export interface LedgerEntry {
   ok: boolean
   /** 耗时（毫秒）。 */
   ms: number
-  /** 失败时的语义错误码（RATE_LIMIT / AUTH / TRANSPORT…）。 */
+  /** 失败时的语义错误码（RATE_LIMIT / ACCOUNT_RESTRICTED / AUTH / TRANSPORT…）。 */
   code?: string
   /** 是否属于「发得太频繁被限流」。 */
   throttled?: boolean
@@ -139,7 +137,7 @@ function readEntries(sinceMs: number): LedgerEntry[] {
 
 /** 失败分类：把语义错误码翻成"人话"，同类合并。 */
 function failureBucket(entry: LedgerEntry): string {
-  if (entry.muted) return '账号被限制'
+  if (entry.code === 'ACCOUNT_RESTRICTED' || entry.muted) return '账号被限制'
   if (entry.throttled) return '限流（发太频繁）'
   if (entry.code === 'RATE_LIMIT') return '限流（未分类）'
   if (entry.code === 'AUTH' || entry.code === 'MISSING_CREDENTIAL') return '登录态问题'

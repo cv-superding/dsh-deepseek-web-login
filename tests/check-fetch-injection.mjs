@@ -155,9 +155,8 @@ await run('晚替换的桩件真的被拿来回放（分类与重试间隔都来
   assert.equal(retryAfter, 5_000, '并发生成是短暂状态，重试间隔应该短')
 })
 
-await run('40303 CHALLENGE_REQUIRED 要给出可执行指引，且不自动重试', async () => {
-  // 用户实测 2026-11-04：PoW 已过、站点仍要求第二道挑战（人机验证）。
-  // 旧文案只有一串英文（CHALLENGE_REQUIRED），等于没说；自动重试也没用（验证得人来过）。
+await run('40303 CHALLENGE_REQUIRED 只指向服务方验证指引，拒绝时停止', async () => {
+  // PoW 已过、站点仍要求第二道挑战；不能建议等待后重试或切换账号。
   const envelope = () =>
     new Response(`{"code":0,"msg":"","data":{"biz_code":40303,"biz_msg":"CHALLENGE_REQUIRED"}}`, {
       status: 200,
@@ -167,7 +166,9 @@ await run('40303 CHALLENGE_REQUIRED 要给出可执行指引，且不自动重�
   assert.equal(thrown?.code, 'PROVIDER_ERROR', `实际 ${thrown?.code}（人机验证不该自动重试）`)
   const message = String(thrown?.message ?? '')
   assert.ok(message.includes('人机验证'), `文案要点明是人机验证：${message}`)
-  assert.ok(message.includes('浏览器窗口登录'), `文案要给出第一步动作：${message}`)
+  assert.ok(message.includes('服务方提供的验证指引'), `文案要指向服务方的验证指引：${message}`)
+  assert.ok(message.includes('验证被拒绝，请停止请求'), `被拒时必须明确停止：${message}`)
+  assert.ok(!/浏览器窗口登录|换一个号|换账号|10~30 分钟|稍后.*重试|重新尝试/.test(message), `不应提供账号切换或等待重试建议：${message}`)
 })
 
 console.log()

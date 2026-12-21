@@ -23,7 +23,7 @@ import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFil
 import { join } from 'node:path'
 import { resolveDshHome, webLoginDir } from './paths.ts'
 import type { WebAuth } from './auth.ts'
-import { AdapterLlmError, describeError, httpErrorCode, parseRetryAfterMs } from './auth.ts'
+import { AdapterLlmError, describeError, httpErrorCode, isAuthFailureMessage, parseRetryAfterMs } from './auth.ts'
 // 默认区间来自 gate.ts —— 设置页的滑块边界与这里的默认值必须是**同一份**，否则界面显示的和实际跑的不是一回事。
 import {
   DEFAULT_CLEANUP_BATCH,
@@ -36,7 +36,6 @@ import { currentContextMode, decideFeed, effectiveReuseLimit, firstDifference, n
 // 🔴 0.6.42：PoW 改在浏览器页面内求解（见 `solvePow`）。
 import {
   readPageUserToken,
-  requestTransportProfileReset,
   solvePowInPage,
   systemBrowserAvailable,
   transportPageLoggedOut,
@@ -158,29 +157,18 @@ export function envelopeError(json: any): { code: number; msg: string } | undefi
 }
 
 /**
- * 账号被临时限制判定（实测 2026-09-11）：
- *   {"code":0,"data":{"biz_code":5,"biz_msg":"user is muted",
- *                     "biz_data":{"is_muted":1,"mute_until":1789173841.894}}}
- * 这是**服务端对账号的限制**（免费网页端对高频自动化调用的静默限流），不是插件 bug：
- * 登录态有效、建会话也成功，只有 completion 被拒。必须把解除时间明确告诉用户，
- * 并且**不要空转重试** —— 否则每一轮都白发请求，还可能延长限制。
+ * 识别服务端标记的账号限制：`biz_code=5` 或明确的 `user is muted` 文案。
+ * 该判据不推断触发原因或限制时长；仅当信封提供有效 `mute_until` 时记录解除时间。
+ * 这类拒绝不自动重试，也不触发账号切换。
  */
 export function isMutedError(biz: { code?: number; msg?: string } | undefined): boolean {
   return biz?.code === 5 || /user\s+is\s+muted|account\s+is\s+muted/i.test(String(biz?.msg ?? ''))
 }
 
 /**
- * 账号被**永久封禁**：`biz_code=10` / `USER_IS_BANNED`。
- *
- * 与 `muted`（5，带 `mute_until`、几周后自己会好）的区别只在「会不会自己恢复」；
- * 处理路径相同（换号能接着干），但**文案必须分开** —— 用户看到「临时禁言」和
- * 「永久封禁」该做的事完全不同。
- *
- * 实测文案族（2026-11）：
- *   - 「由于违规次数过多，你的账户已被临时停用」
- *   - `Due to violation of user policies, your account has been suspended until …`
- *
- * ⚠️ 别把这两条的**字面**当判据写死：上游话术会改。码优先，文案只作兜底。
+ * 识别服务端标记的封禁类账号限制：`biz_code=10`、`USER_IS_BANNED` 或明确的限制文案。
+ * 该判据不推断触发原因、是否永久或解除时间；收到此类响应时停止，不切换账号继续请求。
+ * 文案只作兜底判据，服务端业务码优先。
  */
 export function isBannedError(biz: { code?: number; msg?: string } | undefined): boolean {
   if (biz?.code === 10) return true
@@ -188,19 +176,13 @@ export function isBannedError(biz: { code?: number; msg?: string } | undefined):
   return /USER_IS_BANNED|violation\s+of\s+user\s+polic|账户已被(?:临时)?停用|账号已被(?:临时)?停用/i.test(msg)
 }
 
-/**
- * **设备**被判风控：`biz_code=11` / `RISK_DEVICE_DETECTED`。
- *
- * 🔴 这是**设备级**而不是账号级判定 —— 换账号没有用：新号会立刻继承同一台「可疑设备」
- * 的判定（这正是「换任何账号都报违规停用」的机制）。唯一有效的是换一台设备
- * （重建浏览器 profile ⇒ 新的数美 `device_id`，见 `requestTransportProfileReset`）。
- *
- * 依据 `NIyueeE/ds-free-api` 的错误码表与 `device_id` 说明：该值由数美 SDK 生成、
- * 不可伪造、必须来自真实浏览器、**一账号一值**。
- */
+/** Service reports a device-level restriction; do not change identity or retry to work around it. */
+function hasDeviceRiskSignal(value: unknown): boolean {
+  return /RISK_DEVICE_DETECTED|risk(?:y)?[\s_-]+device|device[\s_-]+risk/i.test(String(value ?? ''))
+}
+
 export function isRiskDeviceError(biz: { code?: number; msg?: string } | undefined): boolean {
-  if (biz?.code === 11) return true
-  return /RISK_DEVICE_DETECTED|risky?\s+device/i.test(String(biz?.msg ?? ''))
+  return biz?.code === 11 || hasDeviceRiskSignal(biz?.msg)
 }
 
 /** 从响应信封里读出解除限制的时间（ms）；读不到返回 undefined。 */
@@ -212,34 +194,54 @@ export function muteUntilMs(json: any): number | undefined {
 }
 
 /**
- * 「能换号接着干」时给的重试退避。
- *
- * 为什么是 2 秒而不是 0：让 dsh-llm-retry 立刻重发，但仍留一点余量 ——
- * 重发进入适配器时，"自动换号"的检查点要先跑完（可能含一次探活）。
- * 它**不是**"等对面恢复"的退避，而是"我马上换个号再试一次"的信号。
- *
- * 导出是为了让 `adapter.ts` 声明重试策略时拿它当 `initialDelayMs`（单一来源）。
+ * HTTP 403 needs the response body to distinguish an invalid token from an account-side denial.
+ * A bare 403 stays a provider error; only explicit auth text/business codes become AUTH.
+ */
+export function classifyHttpFailure(
+  status: number,
+  body = '',
+): { code: string; mutedUntilMs?: number } {
+  if (status !== 403) return { code: httpErrorCode(status) }
+
+  let json: any
+  try {
+    json = JSON.parse(body)
+  } catch {}
+  const biz = envelopeError(json)
+  const message = biz?.msg ?? body
+  // Device risk outranks text-based auth/restriction heuristics. It is a distinct, non-retryable
+  // service decision and must never be converted into AUTH failover or session retirement.
+  if (isRiskDeviceError(biz) || hasDeviceRiskSignal(body)) return { code: 'DEVICE_RISK' }
+  const banned = isBannedError(biz ?? { msg: message })
+  const muted = isMutedError(biz ?? { msg: message })
+  const throttled = isThrottled(message)
+  if (banned || muted) {
+    const reportedUntilMs = muteUntilMs(json)
+    const untilMs =
+      reportedUntilMs !== undefined && reportedUntilMs > Date.now()
+        ? reportedUntilMs
+        : Date.now() + RESTRICTION_HOLD_MS
+    return { code: 'ACCOUNT_RESTRICTED', mutedUntilMs: untilMs }
+  }
+  if (throttled || (biz && bizErrorCode(biz.code) === 'RATE_LIMIT')) return { code: 'RATE_LIMIT' }
+  if ((biz && bizErrorCode(biz.code) === 'AUTH') || isAuthFailureMessage(message)) {
+    return { code: 'AUTH' }
+  }
+  return { code: 'PROVIDER_ERROR' }
+}
+
+/**
+ * Account failover delay used only for an explicitly invalid credential when automatic switching is enabled.
+ * It is not used after a provider restriction or device-risk response.
  */
 export const FAILOVER_RETRY_MS = 2_000
 /**
- * 「设备被判风控」后重建 profile、再重试一次的退避。
- *
- * 为什么是 8 秒：重建 profile 目录 + 冷启动浏览器 + 等调试端口 + 建 CDP 连接，
- * 实测落在 5~15 秒。8 秒让重试落在"多半已经起好了"的窗口里；即使没起好，
- * `launchBrowserTransport` 内部是串行的（`launchPromise`），重试会等它而不是并发起第二个浏览器。
- * 它比 `FAILOVER_RETRY_MS` 长是**故意的** —— 这条路上没有"换个号立刻就能过"的成分。
+ * 明确账号限制但服务端没有给有效解除时间时，本地保留限制标记的观察期限。
+ * 这不是服务端承诺的解除时间；到期后仍应遵循服务方提示。
  */
-export const RISK_DEVICE_RETRY_MS = 8_000
-/**
- * 永久封禁（`USER_IS_BANNED`）后把这个账号**按住**多久 —— 写进 `limit.untilMs`。
- *
- * 为什么必须写：`index.ts` 的账号退场判据只看 `mutedUntilMs`（⇒ `limit`）。封禁不给
- * 解除时间时如果不补一个，这个号在账号库里会一直是"健康"的 ⇒ 下一轮照用 ⇒ 每发一次
- * 都在加重上游的判定，而用户看到的是"换个号也马上被封"。
- *
- * 为什么是 7 天而不是"永久"：它不是真的永久锁 —— 上游万一提前解了，时间到了还能自己回来。
- */
-export const BANNED_HOLD_MS = 7 * 24 * 3_600_000
+export const RESTRICTION_HOLD_MS = 7 * 24 * 3_600_000
+/** @deprecated Use RESTRICTION_HOLD_MS. Kept for compatibility with existing imports. */
+export const BANNED_HOLD_MS = RESTRICTION_HOLD_MS
 /**
  * 限流但**没得换号**时的退避（HTTP 路径用的定值）。
  *
@@ -253,47 +255,24 @@ export const BANNED_HOLD_MS = 7 * 24 * 3_600_000
  */
 const THROTTLE_RETRY_MS = 20_000
 
-/**
- * 被限制时的用户可读文案。
- *
- * 只说结论与解除时间 —— **不解释原因**。原因（免费网页端对高频自动化的静默限流、
- * 登录态其实有效、只有 completion 被拒……）属于开发/排查信息，写在这里就够了：
- * 用户看到报错时只需要知道「是什么 + 到几点结束」，长篇解释只会淹没这两件事。
- */
+/** 账号限制的用户可读文案；只展示服务端明确返回的结论与解除时间，不猜测原因。 */
 function mutedMessage(untilMs: number | undefined): string {
   if (untilMs === undefined) {
-    return 'DeepSeek 网页端已封禁本账号（未给出解除时间）'
+    return 'DeepSeek 网页端返回账号限制响应（未给出解除时间）'
   }
   const when = new Date(untilMs).toLocaleString('zh-CN', { hour12: false })
   const minutes = Math.max(1, Math.round((untilMs - Date.now()) / 60_000))
-  return `DeepSeek 网页端已封禁本账号，${when} 解除（约 ${minutes} 分钟）`
+  return `DeepSeek 网页端返回账号限制响应，${when} 解除（约 ${minutes} 分钟）`
 }
 
-/**
- * 永久封禁（`USER_IS_BANNED`）的文案。
- *
- * 为什么要和 `mutedMessage` 分开：两者都写 `limit`、都走换号，但**用户该做的事不同** ——
- * 「临时禁言」等就行，「永久封禁」这个号已经没了。而且如果用户发现"换几个号都很快被封"，
- * 那已经不是账号问题，得往设备/网络环境那条线查。
- */
+/** Permanent ban responses should stop requests rather than trigger account failover. */
 function bannedMessage(): string {
-  return (
-    'DeepSeek 已永久封禁本账号（USER_IS_BANNED），这个状态不会自己恢复 —— 换号可继续。' +
-    '如果换几个号都在短时间内被封，说明是设备/网络环境维度的判定，不是账号本身。'
-  )
+  return 'DeepSeek 返回账号封禁响应（USER_IS_BANNED）。请停止请求并遵循服务方指引；不要切换账号继续请求。'
 }
 
-/**
- * 设备被判定可疑（`RISK_DEVICE_DETECTED`）的文案。
- *
- * 必须说清「换号没用」：用户的第一反应一定是换个账号再试，而那条路在这里是死的
- * （新号会继承同一台设备的判定），只会把备用号一起送掉。
- */
+/** Device-risk responses are not a reason to reset identity, change network, or retry. */
 function riskDeviceMessage(): string {
-  return (
-    'DeepSeek 判定本机浏览器设备可疑（RISK_DEVICE_DETECTED）。这是设备级判定，换账号无效 —— ' +
-    '插件会重建设备身份后自动重试一次；若仍失败，请稍后再试或换网络环境。'
-  )
+  return 'DeepSeek 返回设备限制响应（RISK_DEVICE_DETECTED）。请停止请求并遵循服务方指引；不要重置浏览器身份、换网络或切换账号后继续尝试。'
 }
 
 /**
@@ -429,17 +408,9 @@ function noteThrottled(now: number = Date.now()): number {
 /**
  * 限流（SSE 路径）该向调用方要多久的退避。
  *
- * 能换号 ⇒ 短退避，让重试**立刻**发生（重发前的检查点会换上可用账号）；
- * 不能 ⇒ 给足渐长退避。问不出来（没注入 / 抛错）时按"不能换号"处理：保守方向 ——
- * 宁可多等一会儿，也不要给一个它其实接不上的短退避（那只会更快地撞同一个限流）。
- *
- * ⚠️ `noteThrottled()` 有副作用（推高 streak），所以**只在真要长退避时才调它** ——
- * 能换号时不烧档位。
+ * 限流后不自动换号；按连续限流次数给有界退避，避免缺少 Retry-After 时落回快速重试。
  */
-function throttleRetryAfterMs(canFailover?: (kind?: 'muted' | 'throttled') => boolean): number {
-  try {
-    if (canFailover?.('throttled') === true) return FAILOVER_RETRY_MS
-  } catch {}
+function throttleRetryAfterMs(): number {
   return noteThrottled()
 }
 
@@ -497,30 +468,39 @@ export function isInvalidRefFileError(biz: { code: number; msg?: string } | unde
   return !!biz && biz.code === 9 && /ref\s*file/i.test(String(biz.msg ?? ''))
 }
 
-function bizErrorMessage(code: number, msg: string): string {
+function bizErrorMessage(code: number, msg = ''): string {
+  if (isInvalidSessionError({ code, msg })) return 'DeepSeek 网页端会话已失效（invalid chat session id）'
+  if (isInvalidRefFileError({ code, msg })) return 'DeepSeek 网页端拒绝了文件引用（invalid ref file id）'
   if (code === 40003 || code === 40001) {
-    return `DeepSeek 网页授权失败：${msg} —— 登录态已过期或无效，请到「设置 → DeepSeek 网页登录」重新登录`
+    return 'DeepSeek 网页授权失败（Authorization Failed）：登录态可能已过期或无效，请到「设置 → DeepSeek 网页登录」重新登录'
   }
-  // 防御：40029 已被信封路径的 throttled 判据接住，正常走不到这里 ——
-  // 留着是怕将来有人只动了判据、忘同步文案，至少文案口径还是对的。
-  if (code === 40029) return '网页版限流：发得太频繁，稍后自动重试'
-  /**
-   * 🔴 2026-11-04（用户实测）：`40303 CHALLENGE_REQUIRED`。
-   *
-   * 它**不是**"PoW 没算" —— 走到这里的请求都已经带着页面内解出来的 `x-ds-pow-response`
-   * （算不出来会先抛 TRANSPORT，不会落到业务码）。这是站点的**第二道挑战**：
-   * 账号被行为特征标记后，要求一次**人机验证**。自动重试没有意义（验证得人来过），
-   * 所以这里保持不可重试，只把「用户该干什么」写清楚 —— 原文案只有一串英文，等于没说。
-   */
+  // 防御：40029 已被信封路径的 throttled 判据接住，正常走不到这里。
+  if (code === 40029) return '网页版限流：请求过于频繁'
   if (code === 40303) {
-    return (
-      '站点要求人机验证（code 40303 CHALLENGE_REQUIRED）—— 工具调用/PoW 都已通过，这是风控追加的挑战。' +
-      '处理：① 到「设置 → DeepSeek 网页登录」点「浏览器窗口登录」打开窗口，手工把验证过掉，再回来重试；' +
-      '② 仍然不行就停 10~30 分钟别再发请求（请求密度本身就是触发条件）；' +
-      '③ 或者在「账号库」里换一个号试。'
-    )
+    return '站点要求人机验证。请遵循服务方提供的验证指引；如验证被拒绝，请停止请求。'
   }
-  return `DeepSeek 网页端错误（code ${code}）：${msg}`
+  if (code === 11) return riskDeviceMessage()
+  if (code === 10) return bannedMessage()
+  if (code === 5) return mutedMessage(undefined)
+  if (code === 9) return 'DeepSeek 网页端拒绝了文件引用（code 9）'
+  // Business text is untrusted server content and is intentionally never copied into errors.
+  return `DeepSeek 网页端错误（code ${code}）`
+}
+
+function httpFailureLabel(code: string): string {
+  switch (code) {
+    case 'AUTH': return 'authorization failure'
+    case 'ACCOUNT_RESTRICTED': return 'account restriction'
+    case 'DEVICE_RISK': return 'device-risk restriction'
+    case 'RATE_LIMIT': return 'rate limited'
+    case 'SERVER': return 'server error'
+    case 'QUOTA': return 'quota response'
+    default: return 'provider error'
+  }
+}
+
+function httpFailureMessage(operation: string, status: number, code: string): string {
+  return `${operation} failed (HTTP ${status}; ${httpFailureLabel(code)})`
 }
 
 // ── PoW 求解 ──────────────────────────────────────────────
@@ -922,10 +902,15 @@ export async function createPowHeader(auth: WebAuth, targetPath: string, signal?
   const text = await resp.text()
   if (!resp.ok) {
     const retryAfter = parseRetryAfterMs(resp.headers.get('retry-after'))
+    const failure = classifyHttpFailure(resp.status, text)
     throw new AdapterLlmError(
-      `DeepSeek PoW challenge failed (HTTP ${resp.status})${text ? `: ${text.slice(0, 160)}` : ''}`,
-      httpErrorCode(resp.status),
-      { status: resp.status, ...(retryAfter !== undefined ? { providerRetryAfterMs: retryAfter } : {}) },
+      httpFailureMessage('DeepSeek PoW challenge', resp.status, failure.code),
+      failure.code,
+      {
+        status: resp.status,
+        ...(failure.mutedUntilMs !== undefined ? { mutedUntilMs: failure.mutedUntilMs } : {}),
+        ...(retryAfter !== undefined ? { providerRetryAfterMs: retryAfter } : {}),
+      },
     )
   }
   let json: any
@@ -1002,14 +987,18 @@ export async function uploadImageFile(
     json = undefined
   }
   if (!resp.ok) {
+    const failure = classifyHttpFailure(resp.status, text)
     throw new AdapterLlmError(
-      `DeepSeek 图片上传失败 (HTTP ${resp.status})${text ? `: ${text.slice(0, 160)}` : ''}`,
-      httpErrorCode(resp.status),
-      { status: resp.status },
+      httpFailureMessage('DeepSeek 图片上传', resp.status, failure.code),
+      failure.code,
+      {
+        status: resp.status,
+        ...(failure.mutedUntilMs !== undefined ? { mutedUntilMs: failure.mutedUntilMs } : {}),
+      },
     )
   }
   const biz = envelopeError(json)
-  if (biz) throw new AdapterLlmError(`DeepSeek 图片上传被拒（code ${biz.code}）：${biz.msg}`, bizErrorCode(biz.code), { status: resp.status })
+  if (biz) throw new AdapterLlmError(bizErrorMessage(biz.code, biz.msg), bizErrorCode(biz.code), { status: resp.status })
   const fileId = json?.data?.biz_data?.id ?? json?.data?.id
   if (typeof fileId !== 'string' || !fileId) {
     throw new AdapterLlmError('DeepSeek 图片上传未返回 file_id', 'MALFORMED_RESPONSE', { status: resp.status })
@@ -1035,10 +1024,15 @@ export async function createChatSession(auth: WebAuth, signal?: AbortSignal): Pr
   const text = await resp.text()
   if (!resp.ok) {
     const retryAfter = parseRetryAfterMs(resp.headers.get('retry-after'))
+    const failure = classifyHttpFailure(resp.status, text)
     throw new AdapterLlmError(
-      `DeepSeek session create failed (HTTP ${resp.status})${text ? `: ${text.slice(0, 160)}` : ''}`,
-      httpErrorCode(resp.status),
-      { status: resp.status, ...(retryAfter !== undefined ? { providerRetryAfterMs: retryAfter } : {}) },
+      httpFailureMessage('DeepSeek session create', resp.status, failure.code),
+      failure.code,
+      {
+        status: resp.status,
+        ...(failure.mutedUntilMs !== undefined ? { mutedUntilMs: failure.mutedUntilMs } : {}),
+        ...(retryAfter !== undefined ? { providerRetryAfterMs: retryAfter } : {}),
+      },
     )
   }
   let json: any
@@ -1059,10 +1053,10 @@ export async function createChatSession(auth: WebAuth, signal?: AbortSignal): Pr
 }
 
 /** 尽力删除一个网页端会话（避免污染用户网页端聊天列表）。失败静默。 */
-// ── 会话清理：把「每轮建一个立刻删一个」的机器特征压下来 ──────────────
+// ── 会话清理：控制临时会话的删除节奏 ───────────────────────────────
 //
 // 背景：一次模型调用要发 4 个请求 —— 建会话 → 取 PoW → completion → 删会话。
-// 其中「每轮新建一个临时会话、用完立刻删掉」是最强的机器行为特征之一（真人绝不会这样）。
+// deferred 模式会把删除合并处理，减少逐轮清理产生的额外请求。
 //
 // 为什么不能直接复用会话：DSH 每次把**全量历史**交给我们，而网页端会话是**有状态**的，
 // 复用会让服务端看到「历史 + 全量 prompt」两份上下文，迅速撑爆窗口。所以只能优化**删除侧**。
@@ -1087,8 +1081,8 @@ export interface SessionCleanupPolicy {
    * 三对区间（可选）。给了就"每轮 / 每次重新随机抽"，没给就保持固定值语义 ——
    * 这样老调用方（传死 batchSize / delayMs 的）行为完全不变。
    *
-   * 为什么要有：**固定值本身就是机器特征** —— 每次都攒到第 8 个就动手、每次都正好等 90 秒、
-   * 逐个删除时请求连发（中间 0 间隔）。真人不会这么精确。
+   * 这些可选区间用于配置每轮的批量阈值、等待时间与相邻删除请求间隔；
+   * 没有区间时保持旧调用方传入固定值的行为。
    */
   batchRange?: CleanupRange
   delayRange?: CleanupRange
@@ -1344,8 +1338,7 @@ export function createSessionCleaner(options: SessionCleanerOptions = {}): Sessi
   /**
    * 删一批：优先一个请求批量删；服务端不接受则**逐个删**。
    *
-   * 逐个删时两个请求之间会停一个随机间隔 —— 原来这里是**连发**（一批 20 个就是 20 个连续请求），
-   * 那是最像脚本的部分。
+   * 逐个删时两个请求之间会保留可配置间隔，避免清理任务产生连续的请求突发。
    */
   async function deleteChunk(batch: { auth: WebAuth; sessionId: string }[]): Promise<void> {
     if (batch.length === 0) return
@@ -1668,7 +1661,12 @@ export function classifyAuthEnvelope(json: unknown): { ok: true } | { ok: false;
   // 业务码必须是**数值**：字符串 "401" 这种错型信封不能当成功
   if (typeof obj.code !== 'number') return fail('users/current 缺少数值业务码（形状不符）')
   const bizError = envelopeError(obj)
-  if (bizError) return fail(bizError.msg)
+  if (bizError) {
+    const label = bizErrorCode(bizError.code) === 'AUTH'
+      ? 'Authorization Failed'
+      : `users/current returned a business error (code ${bizError.code})`
+    return fail(label)
+  }
   if (obj.code !== 0 || !obj.data || typeof obj.data !== 'object' || Array.isArray(obj.data)) {
     return fail('users/current 缺少用户数据（形状不符）')
   }
@@ -1697,6 +1695,7 @@ export async function validateAuth(
   /** F1（0.2.0）：users/current 自带的限流状态（chat.is_muted / mute_until），探活顺手带回。 */
   limit?: { muted: boolean; untilMs?: number }
   error?: string
+  errorCode?: string
 }> {
   try {
     const resp = await activeFetch(`${DS_BASE}/api/v0/users/current`, { headers: buildDsHeaders(auth), signal })
@@ -1719,7 +1718,11 @@ export async function validateAuth(
       const chat = payload?.chat
       const untilRaw = chat?.mute_until ?? payload?.mute_until
       const untilSec = typeof untilRaw === 'number' ? untilRaw : Number(untilRaw)
-      const untilMs = Number.isFinite(untilSec) && untilSec > 0 ? Math.round(untilSec * 1000) : undefined
+      const reportedUntilMs = Number.isFinite(untilSec) && untilSec > 0 ? Math.round(untilSec * 1000) : undefined
+      const untilMs =
+        chat?.is_muted === true && (reportedUntilMs === undefined || reportedUntilMs <= Date.now())
+          ? Date.now() + RESTRICTION_HOLD_MS
+          : reportedUntilMs
       return {
         ok: true,
         ...(chat && typeof chat.is_muted === 'boolean'
@@ -1734,6 +1737,29 @@ export async function validateAuth(
     if (resp.status === 404) {
       await createPowHeader(auth, '/api/v0/chat/completion', signal)
       return { ok: true }
+    }
+    if (resp.status === 403) {
+      const body = await resp.text()
+      const failure = classifyHttpFailure(resp.status, body)
+      if (failure.code === 'ACCOUNT_RESTRICTED') {
+        // A recognized restriction is not a stale credential. Keep it as account state so
+        // the scheduler will not rotate away and continue on another account.
+        return {
+          ok: false,
+          error: 'users/current returned an explicit account restriction',
+          errorCode: 'ACCOUNT_RESTRICTED',
+          limit: { muted: true, ...(failure.mutedUntilMs !== undefined ? { untilMs: failure.mutedUntilMs } : {}) },
+        }
+      }
+      if (failure.code === 'DEVICE_RISK') {
+        return { ok: false, error: riskDeviceMessage(), errorCode: 'DEVICE_RISK' }
+      }
+      return {
+        ok: false,
+        // Probe rechecks mark credentials stale only when this 403 is explicitly an auth failure.
+        error: failure.code === 'AUTH' ? 'users/current HTTP 403: Authorization Failed' : 'users/current HTTP 403',
+        ...(failure.code === 'AUTH' ? { errorCode: 'AUTH' } : {}),
+      }
     }
     return { ok: false, error: `users/current HTTP ${resp.status}` }
   } catch (error: any) {
@@ -1863,18 +1889,6 @@ export interface SseStateOptions {
    * 那里对未知 kind 的处理没人守（多一种事件就多一处可能被当成"未知"丢掉）。
    */
   onResponseMessageId?: (id: number) => void
-  /**
-   * 宿主给的「当前账号被限流时，还能不能换号接着干」。
-   *
-   * 🔴 SSE 这条路径**必须**问它，而且答案要与 HTTP 那条路径一致：
-   * 能换号 ⇒ 给短退避（2s），让调用方（dsh-llm-retry）立刻重发，由重发前的检查点换上可用账号；
-   * 不能 ⇒ 给足渐长退避（40~117s）。
-   *
-   * 缺了它会怎样（实测 2026-09-27 14:35:32）：SSE 节流直接抛 49.2 秒，而 dsh-llm 的默认策略
-   * 上限是 10 秒 ⇒ **一次都不重试**、整轮以 error 结束 ⇒ 用户得手点「继续」；
-   * 而"能换号"的那套逻辑当时只挂在 HTTP 路径上，SSE（节流最常见的形态）根本走不到。
-   */
-  canFailover?: (kind?: 'muted' | 'throttled' | 'auth') => boolean
 }
 
 /** F28：思考的标准包装标签。孤儿兜底用（见 finish 里的判据）。 */
@@ -2130,10 +2144,9 @@ export function createSseState(options: SseStateOptions = {}) {
           event.retryAfterMs = 5_000
           event.rateLimitKind = 'concurrent'
         } else if (isThrottled(message)) {
-          // 账号级节流（「消息发送过于频繁，请稍后重试」）：能换号就立刻重发（由重发前的
-          // 检查点换号），不能换号才给渐长退避。
+          // 账号级节流（「消息发送过于频繁，请稍后重试」）：不切号，按连续限流次数渐长退避。
           event.code = 'RATE_LIMIT'
-          event.retryAfterMs = throttleRetryAfterMs(options.canFailover)
+          event.retryAfterMs = throttleRetryAfterMs()
           event.rateLimitKind = 'throttled'
         }
         out.push(event)
@@ -2150,7 +2163,7 @@ export function createSseState(options: SseStateOptions = {}) {
           event.rateLimitKind = 'concurrent'
         } else if (isThrottled(full)) {
           event.code = 'RATE_LIMIT'
-          event.retryAfterMs = throttleRetryAfterMs(options.canFailover)
+          event.retryAfterMs = throttleRetryAfterMs()
           event.rateLimitKind = 'throttled'
         }
         out.push(event)
@@ -2369,9 +2382,7 @@ export async function* parseWebSse(body: any, options?: SseStateOptions): AsyncG
  * 证明同会话历史**不会**进入上下文。
  * （0.1.21 注释里「复用会让上下文翻倍」的说法是未经实测的推理，已被这次实验推翻。）
  *
- * 收益：实测 2026-09-12 一天建了 182 个网页端会话（峰值 74 个/小时、最密 8 个/分钟），
- * 因为每个 DSH 回合 = 建一个会话、用完再删一个 —— 真人不会这样建删对话。
- * 复用后建会话数降到「轮次 / N」。
+ * 收益：复用会减少重复创建网页端会话的次数，按配置的复用轮次分摊创建操作。
  */
 export const DEFAULT_SESSION_REUSE_TURNS = 20
 
@@ -2703,7 +2714,7 @@ export interface FeedDecisionNote {
    *
    * 🔴 为什么必须记（2026-10-02 用户报"每次调用工具就重发一大段"被发现查不了）：
    * 上面那几个字段只回答"**为什么**走了全量"，回答不了"**发了多大**"。
-   * 而"发了多大"才是"是不是在烧额度 / 像不像脚本"的直接证据 ——
+   * 而"发了多大"才是分析请求体积和额度消耗的直接数据 ——
    * 没有它就只能靠读分享页去**估**，估出来的数字不能用来说服任何人（包括自己）。
    */
   promptChars: number
@@ -2875,8 +2886,7 @@ async function leaseSession(
  * 两个理由，都是用户明确提的：
  *  1. **"回到原来的窗口还要能接着聊"** —— 把会话删了，等于把他那个窗口的上下文扔了；
  *     他只能得到一个空白的新会话。槽是内存态、淘汰本来就不该有"销毁用户数据"的副作用。
- *  2. **"删"本身是最强的机器特征之一**：真人不会每开一个新窗口就顺手删掉一个旧对话。
- *     网页端留着的会话由用户自己管理（面板有「立即清理」，设置里也有清理策略）。
+ *  2. 会话淘汰只移除本地复用状态，不删除网页端会话；网页端会话由用户在页面或设置面板中管理。
  *
  * 链一并清掉：槽没了的窗口下一轮会拿到**新会话**（`reused=false` ⇒ `detach('new-session')`），
  * 旧链再留着只会指向一个这个窗口已经不用的会话。
@@ -3048,20 +3058,8 @@ export interface CompletionParams {
    * ⚠️ 宿主仍应让 `deleteWebSessions === false`（"一个都不许删"总闸）把它接成 undefined。
    */
   onDiscardSession?: (sessionId: string) => void
-  /**
-   * 当前账号被限时问宿主：「换个账号还能不能接着干」。
-   *
-   * 用途只有一个 —— 决定这次失败给**长退避**还是**短退避**：
-   *  - true（宿主开了自动换号、账号库里还有可用候选）⇒ 给短退避，让 dsh-llm-retry **立刻重发**；
-   *    重发进入适配器时，自动换号的检查点会换上可用账号 ⇒ **整轮任务不用人插手就能接下去**。
-   *  - false ⇒ 保持 0.4.0 之前的行为：把解除时间当退避（几小时）⇒ 重试策略直接放弃，不做无用的空转。
-   *
-   * ⚠️ 不注入 ⇒ 行为与以前完全一致。宿主返回异常时按 false 处理（保守）。
-   *
-   * 三种 `kind`：`'muted'`（封禁）／`'throttled'`（限流）／`'auth'`（凭证被服务端作废）。
-   * `'auth'` 是 0.6.8 加的：死号比限流更该换 —— 限流等一下会自己好，死号等多久都没用。
-   */
-  canFailover?: (kind?: 'muted' | 'throttled' | 'auth') => boolean
+  /** 仅明确 AUTH 失败可以按用户设置自动切到另一个已配置账号。 */
+  canFailover?: (kind?: 'auth') => boolean
 }
 
 /**
@@ -3084,16 +3082,9 @@ const defaultTransport: CompletionTransport = { createSession: createChatSession
  *  - 其它业务错误 → 按业务码抛出（AUTH / RATE_LIMIT / PROVIDER_ERROR…）。
  */
 /**
- * 宿主给的「当前账号被限时，还能不能换号接着干」。
- *
- * 🔴 **单一来源**：`openCompletion`（HTTP 路径）与 `streamWebCompletion`（SSE 路径）都必须走它 ——
- * 两条路径的答案不一致时会出现最难查的故障：SSE 给长退避放弃重试，而 HTTP 给短退避重发，
- * 用户看到的就是"有时自己接下去了、有时必须手点继续"。
- *
- * 问不出来（没注入 / 抛错）时按**不能**处理 —— 保守方向：宁可让用户多点一次「继续」，
- * 也不要给一个它其实接不上的短退避（那只会更快地撞同一个限流）。
+ * 宿主给的 AUTH 失败账号切换判据。服务端限流或账号限制不进入此路径。
  */
-function makeCanFailover(params: CompletionParams): (kind?: 'muted' | 'throttled' | 'auth') => boolean {
+function makeCanFailover(params: CompletionParams): (kind?: 'auth') => boolean {
   return (kind) => {
     try {
       return params.canFailover?.(kind) === true
@@ -3277,21 +3268,17 @@ async function openCompletion(
         signal,
       })
     } catch (error: any) {
-      // ⚠️ 只有**网络层状态未知**（请求可能已经发出去一半）才退役。
-      // AUTH / RATE_LIMIT 都是**请求被拒**（PoW 也在 completion 之前求），会话没被动过 ⇒
-      // 退役它只会让用户重新登录后丢掉整段对话。
-      // 2026-10-02 用户现场：登录态过期 ⇒ 401 ⇒ 会话被弃 ⇒ 重登后"网页端又新建一个窗口"、
-      // 29 条历史全量重发（他要的恰恰是"回到原来那个会话接着聊"）。
+      // Only an unknown network outcome retires the session. Explicit auth, rate-limit,
+      // account-restriction, and device-risk responses never invalidate this DSH session.
       const rejected =
-        error instanceof AdapterLlmError && (error.code === 'AUTH' || error.code === 'RATE_LIMIT')
+        error instanceof AdapterLlmError &&
+        (error.code === 'AUTH' || error.code === 'RATE_LIMIT' || error.code === 'ACCOUNT_RESTRICTED' || error.code === 'DEVICE_RISK')
       if (rejected) keepIds?.add(sessionId)
       else {
         retireSession(sessionId)
         params.onDeleteSession?.(sessionId)
       }
-      // ⚠️ N04：**先放行已经是 AdapterLlmError 的错误**。
-      // 旧写法无条件包成 TRANSPORT，会把 PoW/网络层带出来的 AUTH / RATE_LIMIT
-      // 等结构化分类抹掉 —— 宿主于是按"可重试的传输错误"处理本该停止重试的情况。
+      // Preserve structured auth, rate-limit, account-restriction, and device-risk errors instead of wrapping them as TRANSPORT.
       if (error instanceof AdapterLlmError) throw error
       if (params.signal?.aborted) throw new AdapterLlmError('DeepSeek web request aborted by caller', 'ABORTED', { cause: error })
       throw new AdapterLlmError(`DeepSeek web request failed: ${error?.message ?? error}`, 'TRANSPORT', { cause: error })
@@ -3299,43 +3286,44 @@ async function openCompletion(
 
     if (!resp.ok) {
       const text = await resp.text().catch(() => '')
-      const code = httpErrorCode(resp.status)
+      const failure = classifyHttpFailure(resp.status, text)
+      const code = failure.code
       const retryAfter = parseRetryAfterMs(resp.headers.get('retry-after'))
       const hint =
         code === 'AUTH'
           ? ' —— 网页登录态可能已过期，请到「设置 → DeepSeek 网页登录」重新登录'
-          : code === 'RATE_LIMIT'
-            ? ' —— 网页版限流'
-            : ''
-      // 🔴 认证/限流被拒时**不要**退役会话（旧写法是无条件 `retireSession() // 失败即弃`）。
-      // 401/403 说的是**令牌**过期、429 说的是**账号级**限流 —— 跟"这个会话"毫无关系：
-      // 换一个新会话账号照样被限，唯一的后果是把用户的对话丢掉（他重新登录后只能新建会话、
-      // 把历史全量重发一遍）。2026-10-02 现场：登录态过期 ⇒ 401 ⇒ 会话被弃 ⇒
-      // `feed-decisions` 里同账号冒出 `new-session`、网页端"又新建一个窗口"。
-      // 会话真的废了会由**业务码**显式告知（`isInvalidSessionError`），那条路径照旧退役；
-      // 5xx / 网络失败 / 取消也照旧退役（服务端可能已经开始生成，会话停在半路 —— N04 的意图）。
-      if (code === 'AUTH' || code === 'RATE_LIMIT') keepIds?.add(sessionId)
+          : code === 'ACCOUNT_RESTRICTED'
+            ? ' —— 账号受到服务端限制，请停止请求并遵循服务方提示'
+            : code === 'DEVICE_RISK'
+              ? ` —— ${riskDeviceMessage()}`
+              : code === 'RATE_LIMIT'
+                ? ' —— 网页版限流'
+                : ''
+      // Explicit auth, rate-limit, account-restriction, and device-risk responses do not invalidate the DSH session.
+      if (code === 'AUTH' || code === 'RATE_LIMIT' || code === 'ACCOUNT_RESTRICTED' || code === 'DEVICE_RISK') keepIds?.add(sessionId)
       else {
         retireSession(sessionId)
         params.onDeleteSession?.(sessionId)
       }
-      // 0.6.8：AUTH（HTTP 401/403）也走"能不能换号"这条判据 ——
+      // 明确 AUTH（HTTP 401 或带授权错误文案的 403）也走"能不能换号"这条判据 ——
       // 能换号 ⇒ 5s 后重发，由重发前的检查点换上可用账号，整轮自己接下去（用户不用手点「继续」）；
       // 不能 ⇒ 10 分钟（> maxDelayMs）⇒ 重试策略直接放弃，行为与加这个功能之前一致。
       const authRetryAfterMs =
         code === 'AUTH' ? (canFailover('auth') ? AUTH_FAILOVER_RETRY_MS : AUTH_GIVEUP_RETRY_MS) : undefined
+      const providerRetryAfterMs =
+        code === 'DEVICE_RISK'
+          ? undefined
+          : code === 'RATE_LIMIT'
+            ? Math.max(THROTTLE_RETRY_MS, retryAfter ?? 0)
+            : retryAfter ?? authRetryAfterMs
       throw new AdapterLlmError(
-        `DeepSeek web completion failed (HTTP ${resp.status})${text ? `: ${text.slice(0, 200)}` : ''}${hint}`,
+        `${httpFailureMessage('DeepSeek web completion', resp.status, code)}${hint}`,
         code,
         {
           status: resp.status,
-          // 服务端给了 Retry-After 就以它为准（那是它自己说的解除时间）；没给才用我们的两档。
-          ...(retryAfter !== undefined
-            ? { providerRetryAfterMs: retryAfter }
-            : authRetryAfterMs !== undefined
-              ? { providerRetryAfterMs: authRetryAfterMs }
-              : {}),
-          cause: new Error(text),
+          ...(failure.mutedUntilMs !== undefined ? { mutedUntilMs: failure.mutedUntilMs } : {}),
+          // Retry-After 是最短等待时间；限流至少等本地退避档，避免缺头时落回快速默认重试。
+          ...(providerRetryAfterMs !== undefined ? { providerRetryAfterMs } : {}),
         },
       )
     }
@@ -3363,9 +3351,8 @@ async function openCompletion(
     const biz = envelopeError(parsed)
     const banned = isBannedError(biz)
     const riskDevice = isRiskDeviceError(biz)
-    // `banned` 与 `muted` 同族（换号能接着干），区别只在文案与会不会自己好；
-    // `riskDevice` 是**设备级**，必须另走一条 —— 把它并进 muted，正是
-    // 「换任何账号都报同一个错」的放大器（新号继承同一台设备的判定）。
+    // Ban/mute responses are non-retryable account restrictions. Device-risk responses stay separate
+    // and never trigger an identity reset or automatic retry.
     const muted = !riskDevice && (isMutedError(biz) || banned)
     const busy = !muted && !riskDevice && !!biz && isBusyGenerating(biz.msg)
     // 账号级节流有**两个来源**，合到一个判据里：
@@ -3375,24 +3362,23 @@ async function openCompletion(
     // 结果认了码却没带 providerRetryAfterMs（用例当场抓住）。两条来源的后续处理完全一样。
     const throttled = !muted && !riskDevice && !busy && !!biz && (biz.code === 40029 || isThrottled(biz.msg))
     const untilMs = muteUntilMs(parsed)
+    const restrictionUntilMs =
+      untilMs !== undefined && untilMs > Date.now() ? untilMs : Date.now() + RESTRICTION_HOLD_MS
     // 失败码先算出来 —— 下面 AUTH 那一档要用它判断"这次到底是不是授权失效"
     // （信封里的 40003/40001，HTTP 可能仍是 200）。0.6.8：AUTH 的退避改为条件式。
     const failureCode = !biz
       ? 'MALFORMED_RESPONSE'
       : riskDevice
-        ? 'PROVIDER_ERROR'
-        : muted || busy || throttled
-          ? 'RATE_LIMIT'
-          : isInvalidSessionError(biz)
-            ? 'TRANSPORT'
-            : isInvalidRefFileError(biz)
-              ? 'INVALID_REF_FILE'
-              : bizErrorCode(biz.code)
-    // 设备被判风控 ⇒ 安排重建 profile（换 device_id）。必须在这里做，而不是等用户
-    // 手动清目录：那次重试要能用上新设备才算自愈。
-    if (riskDevice) {
-      requestTransportProfileReset(`上游返回 RISK_DEVICE_DETECTED（biz_code=${biz?.code}）`)
-    }
+        ? 'DEVICE_RISK'
+        : muted
+          ? 'ACCOUNT_RESTRICTED'
+          : busy || throttled
+            ? 'RATE_LIMIT'
+            : isInvalidSessionError(biz)
+              ? 'TRANSPORT'
+              : isInvalidRefFileError(biz)
+                ? 'INVALID_REF_FILE'
+                : bizErrorCode(biz.code)
     const failure = biz
       ? new AdapterLlmError(
           riskDevice
@@ -3409,43 +3395,20 @@ async function openCompletion(
           failureCode,
           {
             status: resp.status,
-            // 解除时间远大于重试策略的上限 → dsh-llm-retry 会直接放弃重试（而不是空转打请求）
-            // ⚠️ 但如果**能换号**（宿主开了自动换号且还有可用候选），就不要放弃 —— 给短退避，
-            // 让重试立刻发生；重发时自动换号的检查点会换上可用账号，整轮任务自己就能接下去。
-            // 设备级判定：给一次**短**退避，让「重建 profile 之后的那次重试」真的发生
-            // （重建 + 起浏览器约 5-15s，8s 够启动流程在内部等完）。
-            // 🔴 刻意**不调** `canFailover`：这里换号是死路 —— 新号会继承同一台设备的判定，
-            //    唯一有效的是换设备（见 requestTransportProfileReset）。
-            ...(riskDevice ? { providerRetryAfterMs: RISK_DEVICE_RETRY_MS } : {}),
-            // 永久封禁：账号已经废了，**必须让它退场**（写 mutedUntilMs ⇒ 宿主落 `limit`），
-            // 否则下一轮还会拿它发请求，每一次都在加重判定。
-            ...(banned ? { mutedUntilMs: untilMs ?? Date.now() + BANNED_HOLD_MS } : {}),
-            // 退避：能换号就短退避让重试立刻发生；不能就给一个超过重试上限的值，
-            // 让 dsh-llm-retry 直接放弃 —— 同一个被封的号隔几秒再撞一次，只会让判定更重。
-            ...(banned
-              ? { providerRetryAfterMs: canFailover('muted') ? FAILOVER_RETRY_MS : AUTH_GIVEUP_RETRY_MS }
-              : {}),
-            ...(muted && untilMs !== undefined
-              ? {
-                  providerRetryAfterMs: canFailover('muted') ? FAILOVER_RETRY_MS : Math.max(0, untilMs - Date.now()),
-                }
-              : {}),
-            // 绝对值单独带一份：宿主会把它记到账号上，在设置页显示倒计时
-            ...(muted && untilMs !== undefined ? { mutedUntilMs: untilMs } : {}),
+            // Account-level mute/ban responses are not retryable and never trigger account failover.
+            ...(banned || muted ? { mutedUntilMs: restrictionUntilMs } : {}),
             // 0.6.8 授权失效（信封里的 40003/40001）：与 HTTP 401 那条同样处理 ——
             // 能换号 ⇒ 5s 后重发（检查点换号接上）；不能 ⇒ 600s > maxDelayMs ⇒ 直接放弃重试。
             ...(failureCode === 'AUTH'
               ? { providerRetryAfterMs: canFailover('auth') ? AUTH_FAILOVER_RETRY_MS : AUTH_GIVEUP_RETRY_MS }
               : {}),
             ...(busy ? { providerRetryAfterMs: 5_000 } : {}),
-            // 节流：能换号给 2s（让重试立刻发生），否则 20s（HTTP 路径的定值；
-            // SSE 路径走渐长的 throttleRetryAfterMs，首档 40s —— 两条路都受同一个
-            // "能不能换号"支配，值不同只是因为 SSE 那边还有"越撞越长"的语义）
-            ...(throttled ? { rateLimitKind: 'throttled' as const, providerRetryAfterMs: canFailover('throttled') ? FAILOVER_RETRY_MS : THROTTLE_RETRY_MS } : {}),
+            // 限流不触发换号；同一账号至少等待一个退避档再重试。
+            ...(throttled ? { rateLimitKind: 'throttled' as const, providerRetryAfterMs: THROTTLE_RETRY_MS } : {}),
           },
         )
       : new AdapterLlmError(
-          `DeepSeek 网页端返回了非流式响应（content-type: ${contentType || 'unknown'}）：${text.slice(0, 200)}`,
+          `DeepSeek 网页端返回了非流式响应（HTTP ${resp.status}）`,
           'MALFORMED_RESPONSE',
           { status: resp.status },
         )
@@ -3541,7 +3504,6 @@ export async function* streamWebCompletion(
   const slotKey = requestSlotKey(auth, params)
   /** 本轮真的按某条链发过吗（收尾时按它决定是"接上"还是"作废"）。 */
   let sentChainKey: string | undefined
-  // SSE 路径也要问「还能不能换号」（与 openCompletion 同一个判据）：节流的退避长短由它决定。
   const canFailover = makeCanFailover(params)
   const rawLimit = params.sessionReuseTurns ?? DEFAULT_SESSION_REUSE_TURNS
   // 与 leaseSession 同一判据（链式不轮换）：这里决定"跑完的那一轮要不要放过承载链的会话"，
@@ -3625,8 +3587,8 @@ export async function* streamWebCompletion(
    * （它在 `await openCompletion(...)` 之后才赋值），`id === sessionId` 恒假 ⇒ 会连
    * "本轮真正在用的那个会话"一起退役。必须先把它记下来 —— 只有 `openCompletion` 知道。
    *
-   * 判据（在那里判，这里只消费）：`AUTH`（HTTP 401/403、信封 40003/40001）与
-   * `RATE_LIMIT`（HTTP 429、`user is muted`、`busy generating`、`throttled` 文案族）
+   * 判据（在那里判，这里只消费）：`AUTH`（HTTP 401、明确授权文案的 403、信封 40003/40001）与
+   * `RATE_LIMIT`（HTTP 429、带限制信息的 403、`user is muted`、`busy generating`、`throttled` 文案族）
    * 说的都是**账号级**状态 —— 令牌过期、账号被限到某时刻、账号同时在生成。
    * 换一个新网页端会话一点用都没有（账号照样被限），唯一的效果是把用户的对话丢掉：
    * 他重新登录后只能新建会话、把整段历史全量重发一遍。
@@ -3693,9 +3655,6 @@ export async function* streamWebCompletion(
     if (timer) clearTimeout(timer)
     iterator = parseWebSse(body, {
       thinkingEnabled: params.thinkingEnabled,
-      // 🔴 必须传下去：SSE 节流的退避取决于"还能不能换号"。少了它，节流会抛 40~117s，
-      // 超过 dsh-llm 策略上限 ⇒ 一次都不重试、整轮失败（实测 2026-09-27 14:35:32）。
-      canFailover,
       onResponseMessageId: (id) => {
         responseMessageId = id
       },

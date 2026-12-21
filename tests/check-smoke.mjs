@@ -64,6 +64,13 @@ await test('台账：空库汇总不炸，结构完整', async () => {
   assert.deepEqual(summary.failures, {})
 })
 
+await test('台账：账号限制按明确类别汇总', async () => {
+  const { noteCall, summarizeLedger } = await import('../src/ledger.ts')
+  noteCall({ at: Date.now(), purpose: 'restriction-check', ok: false, ms: 100, code: 'ACCOUNT_RESTRICTED' })
+  const summary = summarizeLedger(1)
+  assert.equal(summary.failures['账号被限制'], 1)
+})
+
 await test('台账：写入后能汇总，且失败分类是人话', async () => {
   const { noteCall, summarizeLedger, pruneLedger } = await import('../src/ledger.ts')
   const now = Date.now()
@@ -73,9 +80,9 @@ await test('台账：写入后能汇总，且失败分类是人话', async () =>
   noteCall({ at: now - 10_000, purpose: 'chat', ok: false, ms: 200, code: 'RATE_LIMIT', throttled: true, accountId: 'acc_test' })
 
   const summary = summarizeLedger(1)
-  assert.equal(summary.calls, 4)
+  assert.equal(summary.calls, 5)
   assert.equal(summary.succeeded, 3)
-  assert.equal(summary.failed, 1)
+  assert.equal(summary.failed, 2)
   assert.equal(summary.failures['限流（发太频繁）'], 1)
   assert.ok(summary.gaps, 'chat 调用之间应能算出间隔')
   // 口径（审计 F19）：session-title 仍不算（DSH 自己发的旁路请求，会把分布拉平），

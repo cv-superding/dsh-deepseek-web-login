@@ -15,7 +15,7 @@
  * 用法: node tests/check-accounts-view.mjs
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -162,6 +162,27 @@ await test('sections 里的账号保留 display / label / cookieMeta 等渲染�
     assert.ok(Array.isArray(a.cookieMeta), `${a.id} 缺 cookieMeta`)
     assert.ok('lastVerifiedAt' in a, `${a.id} 缺 lastVerifiedAt`)
   }
+})
+
+await test('★ 导出 HTTP 只返回文件信息，完整凭证只写到宿主本机文件', async () => {
+  const res = fakeRes()
+  await handler({ method: 'POST', url: `${API_ACCOUNTS}/export` }, res)
+  assert.equal(res.statusCode, 200)
+  const payload = JSON.parse(res.body)
+  assert.deepEqual(Object.keys(payload).sort(), ['count', 'ok', 'path', 'warning'], 'HTTP 导出响应只允许返回白名单字段')
+  assert.equal(payload.ok, true)
+  assert.equal(payload.count, 2)
+  assert.equal(typeof payload.path, 'string')
+  assert.ok(existsSync(payload.path), `导出文件应存在：${payload.path}`)
+  assert.ok(!res.body.includes('tk-view-A') && !res.body.includes('tk-view-B'), 'HTTP 响应不能包含 token')
+  assert.ok(!res.body.includes('c=A') && !res.body.includes('c=B'), 'HTTP 响应不能包含 cookie')
+  const backup = readFileSync(payload.path, 'utf8')
+  assert.ok(backup.includes('tk-view-A') && backup.includes('tk-view-B'), '完整备份只存在本机文件')
+
+  const legacyRes = fakeRes()
+  await handler({ method: 'POST', url: `${API_ACCOUNTS}/export-json` }, legacyRes)
+  assert.equal(legacyRes.statusCode, 404, '旧的回传凭证路由必须不存在')
+  assert.ok(!legacyRes.body.includes('tk-view-A'), '不存在的旧路由也不得泄露凭证')
 })
 
 console.log('③ 分组本身仍然工作（别为了修上面而砍掉分区）')

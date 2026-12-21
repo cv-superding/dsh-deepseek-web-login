@@ -1,8 +1,7 @@
 /**
  * 回归：浏览器代理传输层（官方 DSH 桌面端 fallback）。
  *
- * 当 Electron 的 `net.fetch` 不可用时，用系统 Edge/Chrome 进程代理请求，
- * 让 TLS/HTTP2 指纹与真实浏览器一致。
+ * 当 Electron 的 `net.fetch` 不可用时，使用系统 Edge/Chrome 的浏览器网络栈发送请求。
  *
  * 用法: node tests/check-browser-transport.mjs
  */
@@ -247,36 +246,16 @@ async function main() {
     )
   })
 
-  // 8. 🔴 页面 JS 眼里的环境不能是"自动化指纹"（2026-10-15 实测：站点弹「使用环境异常」，
-  //    CDP 探针读到的三个实锤：UA=HeadlessChrome、webdriver=true、WebGL=软件渲染）
-  await test('传输层页面的 UA / webdriver / WebGL 不许是自动化指纹', async () => {
+  // 8. Browser launch must not weaken normal browser security or override browser identity.
+  await test('传输层启动参数保留默认安全策略且不覆盖浏览器 UA', async () => {
     const { transportBrowserArgs } = await import(
       '../src/browser-transport.ts?args-fp=' + Date.now()
     )
-    const realUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36 Edg/155.0.0.0'
-    const args = transportBrowserArgs('/tmp/fp-profile', realUa)
-    assert.ok(
-      args.includes(`--user-agent=${realUa}`),
-      `页面 UA 必须用账号捕获的那份真实 UA（与请求头一致）。实际：${JSON.stringify(args)}`,
-    )
-    assert.ok(
-      args.includes('--disable-blink-features=AutomationControlled'),
-      'navigator.webdriver 必须回到 false（headless 自己会把它置 true）',
-    )
-    assert.ok(
-      !args.includes('--disable-gpu'),
-      '--disable-gpu 会把 WebGL 逼成软件渲染（Basic Render Driver）—— 那是 headless 的经典指纹',
-    )
-    assert.ok(
-      !args.some((a) => a.startsWith('--user-agent=') && /Headless/i.test(a)),
-      'UA 里不许出现 Headless 字样',
-    )
-    // 没有真实 UA 就宁可不传 —— 编一个"看起来像 Edge"的比留空更假
-    const bare = transportBrowserArgs('/tmp/fp-profile-2')
-    assert.ok(
-      !bare.some((a) => a.startsWith('--user-agent=')),
-      '没有账号 UA 时不该传 --user-agent（不许编造）',
-    )
+    const args = transportBrowserArgs('/tmp/fp-profile')
+    assert.ok(!args.includes('--disable-blink-features=AutomationControlled'))
+    assert.ok(!args.includes('--disable-web-security'))
+    assert.ok(!args.includes('--disable-features=IsolateOrigins,site-per-process'))
+    assert.ok(!args.some((arg) => arg.startsWith('--user-agent=')))
   })
 
   // 8. 禁止头必须被剥掉（交给页面 fetch 会被静默丢弃）
@@ -419,8 +398,7 @@ async function main() {
 
   // 13. ★ 行为级守卫：首次请求把登录态写进传输层**页面**的 localStorage。
   //     只装 cookie 不够 —— 网页端登录态读的是 `localStorage.userToken`；
-  //     页面认为未登录 ⇒ 站点自己的 JS 不会跑（没有会话轮询/长连接）
-  //     ⇒ 而我们的请求却带合法 Bearer = 真人身上不会出现的组合。
+  //     页面应用需要这个字段才能按网页端流程初始化。
   //
   //     ⚠️ 这条要真启浏览器、真发请求，并需要能访问站点 origin
   //     （localStorage 在 about:blank 这种 opaque origin 上直接不可用）。

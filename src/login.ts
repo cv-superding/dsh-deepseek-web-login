@@ -13,7 +13,7 @@
  *        「用户已登录成功、但校验端点不配合 → 凭证永远拿不到」的死局。
  * 非 Electron 环境（纯 web profile）自动降级为「手动粘贴 token」。
  */
-import { pickCookieMeta, type CookieMeta } from './cookies.ts'
+import { isDeepSeekCookieDomain, pickCookieMeta, type CookieMeta } from './cookies.ts'
 import { createRequire } from 'node:module'
 import { captureDefect, clearAuth, maskIdentifier, readAuth, unwrapStoredToken, withVerifiedIdentity, type WebAuth } from './auth.ts'
 import { commitCapturedAuth } from './account-add.ts'
@@ -23,105 +23,25 @@ import { DS_BASE, DEFAULT_WASM_URL, FALLBACK_UA, validateAuth } from './webapi.t
 const PARTITION = 'persist:dsh-deepseek-web-login'
 const LOGIN_URL = `${DS_BASE}/`
 
-// ── 浏览器指纹伪装 ────────────────────────────────────────
-// 事故（2026-09-11 用户实测）：点「浏览器窗口登录」后网页端直接显示
-//   「使用环境异常 —— 当前页面的使用环境可能存在数据和隐私泄露风险，为保障安全，
-//     建议您使用我们的官方产品。」
-// 原因：Electron 的默认 UA 里带应用名与 `Electron/<版本>` 字样，网页端一眼识别出
-// 「这不是普通浏览器」就拒绝服务。所以登录窗口必须报**干净的 Chrome UA**。
-// 顺带一个好处：捕获到的 UA 会用于后续 API 请求（auth.userAgent），干净的 UA 与网页端一致。
-
-/** 当前运行环境对应的平台串（与 Chromium 的取值一致）。 */
-function platformToken(): string {
-  if (process.platform === 'win32') return 'Windows NT 10.0; Win64; x64'
-  if (process.platform === 'darwin') return 'Macintosh; Intel Mac OS X 10_15_7'
-  return 'X11; Linux x86_64'
-}
-
 /**
- * 构造干净的 Chrome UA（剔除 Electron/应用名）。
- * Chromium 大版本取当前运行时真实版本，避免出现「UA 版本与能力不符」这类更明显的矛盾。
- */
-export function buildLoginUserAgent(chromiumVersion = process.versions.chrome): string {
-  const major = String(chromiumVersion ?? '').split('.')[0] || '131'
-  return `Mozilla/5.0 (${platformToken()}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`
-}
-
-/**
- * 清掉 UA-CH（Sec-CH-UA*）里的 Electron/应用品牌 —— 只改 UA 字符串是不够的：
- * Chromium 还会通过 client hints 把品牌列表发出去，里面同样带着非浏览器品牌。
- * 纯函数，便于单测。
- */
-export function sanitizeClientHints(headers: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = { ...headers }
-  for (const key of Object.keys(out)) {
-    const lower = key.toLowerCase()
-    if (lower !== 'sec-ch-ua' && lower !== 'sec-ch-ua-full-version-list' && lower !== 'user-agent') continue
-    const value = String(out[key])
-    if (lower === 'user-agent') {
-      // UA 里出现 Electron / 应用名 → 换成干净 Chrome UA
-      if (/electron/i.test(value)) out[key] = buildLoginUserAgent()
-      continue
-    }
-    // 品牌列表：只保留 Chromium（丢弃 Electron 等非浏览器品牌）
-    const brands = value
-      .split(',')
-      .map((part) => part.trim())
-      .filter((part) => part && !/electron/i.test(part))
-    out[key] = brands.length > 0 ? brands.join(', ') : '"Chromium";v="131", "Not_A Brand";v="24"'
-  }
-  return out
-}
-
-/** 把干净指纹应用到分区与窗口（session 管网络，webContents 管页面里的 navigator.userAgent）。 */
-function applyBrowserFingerprint(ses: any, win: any): void {
-  const ua = buildLoginUserAgent()
-  try {
-    ses.setUserAgent(ua)
-  } catch {}
-  try {
-    win.webContents.setUserAgent(ua)
-  } catch {}
-}
-
-/**
- * 页面内归一化 + 回读「网页端实际看到的指纹」。
+ * 登录环境指纹只做观测，不做伪装。
  *
- * 为什么要回读：服务端对两种 UA 返回的 HTML 完全一样（实测 2026-09-11 探针），
- * 说明「使用环境异常」是**页面内 JS**判定的。既然如此，就必须能看到**页面到底看到了什么**，
- * 否则永远只能猜（UA 改没改对、品牌列表脏不脏、webdriver 是不是 true）。
- *
- * 归一化只动「非浏览器品牌」与 webdriver 这两个明确属于自动化痕迹的字段；
- * 没有 Electron 痕迹时不做任何改写。
+ * 这个 legacy Electron 登录路径按原样（as-is）报告浏览器环境；插件不隐藏自己的身份，
+ * 不改写 User-Agent、Sec-CH-UA、session/webContents 的 UA，也不修改页面里的
+ * navigator.userAgentData 或 navigator.webdriver。
  */
 function observePageFingerprint(win: any, report: { pageUa?: string; pageBrands?: string[]; pageWebdriver?: boolean }): void {
   const script = `(() => {
-    const bad = /electron|dsh|deepseek-harness/i
-    let patchedBrands = null
+    let brands = null
     try {
       const data = navigator.userAgentData
-      if (data && Array.isArray(data.brands)) {
-        const dirty = data.brands.filter((b) => bad.test(String(b.brand)))
-        if (dirty.length > 0) {
-          const clean = data.brands.filter((b) => !bad.test(String(b.brand)))
-          try {
-            Object.defineProperty(Object.getPrototypeOf(data), 'brands', { get: () => clean, configurable: true })
-          } catch {}
-        }
-      }
-    } catch {}
-    try {
-      if (navigator.webdriver) {
-        Object.defineProperty(Object.getPrototypeOf(navigator), 'webdriver', { get: () => false, configurable: true })
-      }
-    } catch {}
-    try {
-      const data = navigator.userAgentData
-      patchedBrands = data && Array.isArray(data.brands) ? data.brands.map((b) => b.brand + '/' + b.version) : null
+      brands = data && Array.isArray(data.brands)
+        ? data.brands.map((b) => b.brand + '/' + b.version)
+        : null
     } catch {}
     return JSON.stringify({
       ua: navigator.userAgent,
-      brands: patchedBrands,
+      brands,
       webdriver: !!navigator.webdriver,
     })
   })()`
@@ -135,7 +55,7 @@ function observePageFingerprint(win: any, report: { pageUa?: string; pageBrands?
             report.pageUa = String(info.ua ?? '')
             report.pageBrands = Array.isArray(info.brands) ? info.brands.map(String) : undefined
             report.pageWebdriver = !!info.webdriver
-            fingerprintReport = { ...(fingerprintReport ?? { at: new Date().toISOString(), url: LOGIN_URL, stripped: [] }), ...report }
+            fingerprintReport = { ...(fingerprintReport ?? { at: new Date().toISOString(), url: LOGIN_URL }), ...report }
           } catch {}
         })
         .catch(() => {})
@@ -168,20 +88,17 @@ let progress: LoginProgress = { open: false }
 let lastResult: { ok: boolean; message: string; at: string } | undefined
 
 /**
- * 最近一次「剔除 Electron 指纹」的记录。
- * 留这个是为了让面板能如实展示「到底改了哪些头、页面实际看到了什么」——
- * 否则用户没法判断环境异常是已经被处理掉了，还是压根没生效。
+ * 最近一次登录环境观测。
+ * 这里的值是浏览器页面实际报告的值，不包含凭证，也不会记录或改写请求头。
  */
 export interface FingerprintReport {
   at: string
   url: string
-  /** 被改写的请求头名（空数组 = 本次没发现 Electron 痕迹） */
-  stripped: string[]
-  /** 页面里回读到的 UA —— 网页端实际看到的就是它 */
+  /** 页面里原样回读到的 UA —— 网页端实际看到的就是它 */
   pageUa?: string
-  /** 页面里回读到的品牌列表（navigator.userAgentData.brands） */
+  /** 页面里原样回读到的品牌列表（navigator.userAgentData.brands） */
   pageBrands?: string[]
-  /** 页面里的 navigator.webdriver（自动化痕迹，正常浏览器为 false） */
+  /** 页面里的 navigator.webdriver，原样报告，不作覆盖 */
   pageWebdriver?: boolean
 }
 
@@ -556,14 +473,11 @@ function progressFrom(buffer: CaptureBuffer): LoginProgress['captured'] {
 async function readCookies(ses: any, buffer: CaptureBuffer): Promise<void> {
   try {
     const cookies: any[] = await ses.cookies.get({})
-    const relevant = cookies.filter((cookie) => String(cookie?.domain ?? '').includes('deepseek.com'))
+    const relevant = cookies.filter((cookie) => isDeepSeekCookieDomain(cookie?.domain))
     if (relevant.length > 0) {
       buffer.cookie = relevant.map((cookie) => `${cookie.name}=${cookie.value}`).join('; ')
-      // 过滤条件与上面拼 cookie 头时**逐字一致**（同一批 relevant）。
       // Electron 的 cookie 对象用 `expirationDate`（秒），会话级不出现该字段。
-      buffer.cookieMeta = pickCookieMeta(relevant, (domain) =>
-        String(domain ?? '').includes('deepseek.com'),
-      )
+      buffer.cookieMeta = pickCookieMeta(relevant, isDeepSeekCookieDomain)
     }
   } catch {}
 }
@@ -588,39 +502,22 @@ async function readPage(win: any, buffer: CaptureBuffer): Promise<void> {
   }
 }
 
-/**
- * 在 session 上挂请求头捕获钩子（同时负责剔除 Electron 指纹）。
- * ⚠️ 一个 session 只能注册一个 onBeforeSendHeaders 处理器（后注册会覆盖先注册），
- * 所以「清理指纹」必须合并在同一个回调里，不能另开一个。
- */
-function hookHeaders(ses: any, buffer: CaptureBuffer, onRewrite?: (info: { url: string; stripped: string[] }) => void): void {
+/** Capture login request headers as-is; never rewrite browser identity headers. */
+function hookHeaders(ses: any, buffer: CaptureBuffer): void {
   ses.webRequest.onBeforeSendHeaders({ urls: ['https://chat.deepseek.com/*', 'https://*.deepseek.com/*'] }, (details: any, callback: any) => {
     const headers = { ...(details?.requestHeaders ?? {}) }
     const lower: Record<string, string> = {}
     for (const [key, value] of Object.entries(headers)) lower[key.toLowerCase()] = String(value)
-    // 先剔除 Electron 品牌（UA 字符串 + UA-CH）；否则网页端会判定「使用环境异常」
-    const sanitized = sanitizeClientHints(headers)
-    const stripped: string[] = []
-    for (const key of Object.keys(headers)) {
-      if (String(headers[key]) !== String(sanitized[key])) stripped.push(key.toLowerCase())
-    }
-    for (const key of Object.keys(headers)) delete headers[key]
-    Object.assign(headers, sanitized)
-    if (stripped.length > 0) onRewrite?.({ url: String(details?.url ?? ''), stripped })
-    // 捕获用**清理后**的头（捕获到的 UA 之后会用于 API 请求，必须是干净的那个）
-    const cleanLower: Record<string, string> = {}
-    for (const [key, value] of Object.entries(headers)) cleanLower[key.toLowerCase()] = String(value)
     if (String(details?.url ?? '').includes('/api/')) {
-      if (!buffer.userAgent && cleanLower['user-agent']) buffer.userAgent = cleanLower['user-agent']
-      const authHeader = cleanLower['authorization']
+      if (!buffer.userAgent && lower['user-agent']) buffer.userAgent = lower['user-agent']
+      const authHeader = lower['authorization']
       if (authHeader?.toLowerCase().startsWith('bearer ')) buffer.headerToken = authHeader.slice(7).trim()
-      if (cleanLower['cookie']) buffer.cookie = cleanLower['cookie']
-      if (cleanLower['x-hif-dliq']) buffer.hifDliq = cleanLower['x-hif-dliq']
-      if (cleanLower['x-hif-leim']) buffer.hifLeim = cleanLower['x-hif-leim']
-      // 收头的规则**只有一处**（`pickExtraHeaders`）：两条登录路径（CDP / webRequest）
-      // 必须收出同一套头，否则"同一个账号换个登录方式，指纹就变了"，而且不会有任何报错。
+      if (lower['cookie']) buffer.cookie = lower['cookie']
+      if (lower['x-hif-dliq']) buffer.hifDliq = lower['x-hif-dliq']
+      if (lower['x-hif-leim']) buffer.hifLeim = lower['x-hif-leim']
+      // Preserve original headers while selecting the same extras as the CDP path.
       if (!buffer.extraHeaders['x-client-version']) {
-        buffer.extraHeaders = pickExtraHeaders(cleanLower)
+        buffer.extraHeaders = pickExtraHeaders(lower)
       }
     }
     callback({ requestHeaders: headers })
@@ -648,15 +545,7 @@ export async function openLoginWindow(logger?: { info?: (m: string) => void; war
   const ses = session.fromPartition(PARTITION)
 
   try {
-    hookHeaders(ses, buffer, (info) => {
-      // 只记第一次命中（避免刷屏），但要保留后面回读到的页面指纹
-      if (!fingerprintReport) {
-        fingerprintReport = { at: new Date().toISOString(), url: info.url, stripped: info.stripped }
-        logger?.info?.(`deepseek-web login: 已剔除 Electron 指纹头 [${info.stripped.join(', ')}]`)
-      } else {
-        fingerprintReport = { ...fingerprintReport, stripped: info.stripped }
-      }
-    })
+    hookHeaders(ses, buffer)
   } catch (error: any) {
     logger?.warn?.(`deepseek-web login: header capture unavailable: ${error?.message ?? error}`)
   }
@@ -673,9 +562,7 @@ export async function openLoginWindow(logger?: { info?: (m: string) => void; war
   })
   loginWindow = win
   win.on('closed', () => cleanup())
-  // ⚠️ 必须在 loadURL 之前应用：网页端第一次请求就带 UA，晚一步就来不及了
-  applyBrowserFingerprint(ses, win)
-  // 页面加载后回读「网页端实际看到的指纹」，并顺手抹掉 JS 侧的品牌/webdriver 痕迹
+  // Observe the page's actual browser identity without changing it.
   observePageFingerprint(win, {})
 
   try {

@@ -1,20 +1,11 @@
 /**
  * 请求闸门（request gate）—— 限制「同一账号上同时在飞的网页端请求」。
  *
- * 为什么需要它（2026-09-12 实测）：
- *  从插件日志反推每次调用的起止时间，272 轮里发现 **16 对时间重叠**，
- *  特征非常清楚：一方是主回答（数百字、6~40 秒），另一方**只有 8~17 个字、耗时 1~3 秒**
- *  —— 那是 DSH 的**会话标题生成**（`options.purpose === 'session-title'`）。
- *  也就是说，你还在等回答的时候，DSH 已经又往同一个账号发了一个短请求。
+ * 同一账号通常只允许一条生成请求进行中；并发调用可能收到服务端的 busy-generation 拒绝。
+ * 这个闸门只协调当前插件实例中的调用，不能确认服务端何时释放生成状态，也不能协调其他进程或窗口。
  *
- *  网页端同一账号**同时只能生成一条**，并发生成会被拒（`A message is being generated…`），
- *  更严重的是实测：双窗口并发生成不到 6 分钟就触发账号级限制（mute 1 天）。
- *  所以「并发」不是能白拿的吞吐，而是要主动规避的风险源。
- *
- * 两道约束：
- *  1. `allowConcurrent === false`（默认）：**串行**，同一时刻只放行一个调用，其余排队（FIFO）。
- *  2. `minIntervalMs`：两次调用**之间**至少间隔这么久（按上一次「结束」时间算），
- *     把请求密度压下来 —— 这是防风控真正起作用的那一项。
+ * 默认串行排队，并按配置控制本机调用间隔。它用于减少插件内的意外重叠，不是服务端限制的绕过方式，
+ * 也不保证请求一定成功或账号不会被限制。
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -22,21 +13,15 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 /**
- * 推荐的调用间隔：**随机区间 2~4 秒**（下限 / 上限）。
- *
- * 为什么是区间而不是固定值：固定间隔的方差≈0，在统计上就是「定时器特征」；
- * 人的操作间隔是有方差的。同类项目 cuckoo-code（从未被风控）用的正是 2000~4000ms 随机区间。
+ * Default local request pacing range: 2–4 seconds (minimum / maximum).
+ * This spaces calls after completion; it does not define or guarantee provider-side limits.
  */
 export const DEFAULT_MIN_REQUEST_INTERVAL_MS = 2_000
 export const DEFAULT_MAX_REQUEST_INTERVAL_MS = 4_000
 
 /**
- * 长任务保护：连续跑这么多次之后，强制长休一次。0 = 关闭。
- *
- * 为什么需要它：间隔只管"两次之间空多久"，管不了"一刻不停跑了多久"。
- * 实测 2026-09-12 一个 SSH 插件开发任务，12 分钟里发了约 70 次请求（大量是只调工具、
- * 不说话的轮次），间隔设到 2~4 秒仍然全程零停顿 —— 那种形态比间隔大小更像脚本，
- * 当天该账号两次被临时限制（第二次长达 3 天）。
+ * Local workload pacing: pause after this many consecutive requests. 0 = disabled.
+ * The inter-call interval alone does not cap sustained request volume; this setting adds a local pause.
  */
 export const DEFAULT_LONG_RUN_THRESHOLD = 15
 /**
@@ -143,14 +128,12 @@ export function clampContextWindow(value: number): number {
 /**
  * 自动切换账号的间隔（分钟）—— **0 表示关闭**。
  *
- * 用途：按时间把当前账号轮换到下一个，让每个账号分到的请求都变少（降低单账号密度）。
+ * 用途：按用户设置的时间间隔轮换账号，默认关闭。
  *
- * ⚠️ 它和"**一被限流就自动换号**"不是一回事，别混：
- *   - 定时均衡轮换 ⇒ 每个号的密度都摊薄，是**分散**；
- *   - 遇限流就换   ⇒ 同一个出口 IP 上多号交替活跃，反而更像"有组织的规避"，是**加剧**。
- * 所以这里**只看时间**：受限的账号会被跳过（它自己用不了），但不会因为它受限就提前切。
+ * 服务端限流、禁言、封禁或设备限制不触发换号；当前账号存在明确限制时，定时轮换也暂停。
+ * 账号切换不能用于绕过服务限制或在另一个账号上继续请求。
  *
- * 代价（界面上要讲清楚）：换号会让投喂链断掉 —— `decideFeed` 有 `account-changed` 一档 ⇒
+ * 代价（界面上要讲清楚）：正常定时换号会让投喂链断掉 —— `decideFeed` 有 `account-changed` 一档 ⇒
  * 必然 `restart` ⇒ 全量重发 + 新会话 + 历史图重新上传。间隔越短，这个代价出现得越频繁。
  */
 export const AUTO_SWITCH_BOUNDS = { min: 0, max: 120 } as const
@@ -196,12 +179,8 @@ export const MAX_INTERVAL_MS = 30_000
 
 // ── 会话清理的三个区间 ────────────────────────────────────────────────────
 //
-// 为什么这三个参数也要"上下限 + 随机"：它们原来都是**固定值**（攒 8 个 / 等 90 秒 /
-// 逐个删时中间没有间隔）。固定值本身就是一种机器特征 —— 每次都攒到第 8 个就动手、
-// 每次都等 90 秒、删除请求像连发。真人不会这么精确。
-//
-// 默认值都围绕原来的固定值取一个区间（均值≈旧值），所以行为上没有突变，
-// 只是把"精确"换成了"有方差"。
+// 这些区间用于控制清理批次大小、等待时间与逐条删除间隔。
+// 默认范围围绕原有值设置；设置成相同上下限时会使用固定值。
 /** 一个可随机取值的区间（闭区间，单位由字段决定）。 */
 export interface CleanupRange {
   min: number
@@ -617,8 +596,7 @@ export function createRequestGate(options: RequestGateOptions = {}): RequestGate
     const consecutiveBreach = longRunThreshold > 0 && consecutive > 0 && consecutive >= longRunThreshold
     const needsBreak = consecutiveBreach || rateBreach
 
-    // 间隔：在 [下限, 上限] 之间**随机**取值，按「上一次结束」时刻算
-    // （不是上一次开始 —— 否则长回答之后的连环请求仍然很密）。每一次的等待都不同，避免定时器特征。
+    // 间隔：在 [下限, 上限] 之间取值，按上一次调用结束时刻计算，避免长回答结束后立刻开始下一次。
     const gap = needsBreak ? Math.round(breakRange.min + random() * Math.max(0, breakRange.max - breakRange.min)) : nextGap()
     if (hasFinished && (needsBreak || maxIntervalMs > 0)) {
       const waitMs = lastFinishedAt + gap - now()
@@ -627,7 +605,7 @@ export function createRequestGate(options: RequestGateOptions = {}): RequestGate
           rateBreach
             ? `deepseek-web: 近 ${Math.round(rateWindowMs / 60000)} 分钟已发 ${recentStarts.length} 次（上限 ${rateMaxInWindow}）` +
               ` —— 长休 ${Math.round(gap / 1000)}s 再继续（滚动窗口限速：小间隙洗不掉这个计数）`
-            : `deepseek-web: 已连续 ${longRunThreshold} 次请求 —— 长休 ${Math.round(gap / 1000)}s 再继续（长任务保护：连续跑比间隔小更像脚本）`,
+            : `deepseek-web: 已连续 ${longRunThreshold} 次请求 —— 长休 ${Math.round(gap / 1000)}s 再继续（长任务保护：本地节流）`,
         )
       }
       if (waitMs > 0) {

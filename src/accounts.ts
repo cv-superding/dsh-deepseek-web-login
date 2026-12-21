@@ -16,24 +16,11 @@
  *   └── deepseek-auth.json       # 旧版单账号文件（只用于首次迁移）
  * ```
  *
- * ## ⚠️ 风险提示（必须让使用者看见，不只是写在文档里）
+ * ## 安全提示
  *
- * 账号库让"换号"变得很容易，而**用多账号轮换规避单账号限流，是有代价的**：
- *
- *  1. 同一服务商会把多账号**关联**起来（同设备、同 IP、同指纹、彼此相近的行为模式）。
- *     一旦被判定为"同一人的多开小号"，处置通常比单账号超频更重，且可能波及**全部**关联账号。
- *  2. 因此本插件**默认只用手动切换**；自动轮换作为**可选**提供 ——
- *     「防风控」页有滑块（按时间均衡轮换），但**默认关闭**。
- *     开了它就是在拿"降低机器特征"换"摊薄单账号密度"：
- *     真人不会在几分钟内换一个账号继续发消息，自动换号是极强的机器行为特征，
- *     与本插件在传输层/间隔/会话清理上"降低机器可识别性"的努力**直接冲突**。
- *     而且判据**只看时间、不看限流状态**："一被限流就换"会让同一出口 IP 上多号交替活跃，
- *     更像有组织的规避 —— 那是加剧关联，不是分散。
- *  3. 账号库里的每个文件都含**可完整登录的凭证**（token + cookie）。
- *     导出的备份文件同样是明文 —— 分享给别人等于把账号给出去。
- *
- * 换句话说：这个功能的目标是「**在你自己的多个正常账号之间切换得更省事**」
- * （比如工作号/个人号），**不是**「靠轮换把限流绕过去」。
+ * 账号库中的每个账号文件都包含可完整登录的凭证（token + cookie）；导出备份同样是敏感凭证，
+ * 应只保存在本机并妥善保管。自动换号默认关闭。切换账号不会解除服务端限制，服务方也可能
+ * 关联多个账号；遇到限流、禁言、封禁或其他拒绝时，应停止请求，不要依靠账号轮换继续请求。
  */
 import { normalizeCookieMetaList } from './cookies.ts'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, chmodSync } from 'node:fs'
@@ -76,7 +63,7 @@ export interface AccountRecord extends WebAuth {
   /** 最近一次主动探活成功的时间（ISO）。见 `src/probe.ts`。 */
   lastVerifiedAt?: string
   /**
-   * 最近一次主动探活**授权类**失败（token 无效 / 过期 / 401 / 403）。
+   * 最近一次主动探活**授权类**失败（明确的 token 无效 / 过期 / 401 响应）。HTTP 403 单独不算授权失效。
    *
    * 🔴 只有授权类才写这里（0.6.6，2026-09-29）：这个字段的语义是「这个号必须重新登录」——
    * 徽章、`isUsable`、重登要不要清登录态全都读它。旧写入点是"探活失败就写"，
@@ -93,12 +80,8 @@ export interface AccountRecord extends WebAuth {
    */
   lastCheckError?: { at: string; message: string }
   /**
-   * 观测到的账号级限制（来自**生成请求被拒**，不是探活）。
-   *
-   * 更正（2026-09-12 实测）：这里原先写"受限期间 users/current 依然 200，所以探活探不出来" ——
-   * 返回 200 是对的，但**响应体里就带着 `chat: { is_muted, mute_until }`**，
-   * 也就是说探活其实探得出来，只是目前还没接上。
-   * 现在这个状态仍然只从**生成失败**里学到（失败信封里的 mute_until，见 webapi.ts 的 muteUntilMs）。
+   * 观测到的账号级服务端限制（来自 users/current 探活或生成请求被拒）。
+   * 未提供有效解除时间时，`untilMs` 表示本地保守观察期限，不是服务端承诺。
    */
   limit?: { untilMs: number; observedAt: string }
 }
@@ -457,11 +440,8 @@ export function upsertAccount(auth: WebAuth, patch: Partial<AccountRecord> = {})
 /**
  * 打包一份导出数据（含明文凭证 —— 调用方必须把风险讲给用户）。
  *
- * ⚠️ 这条数据现在有两条出口，安全姿态不同：
- *   1. `exportAccountsToFile()` + `POST /accounts/export`：**凭证不出宿主**，
- *      宿主自己写盘、只回传路径。始终保留，是回退路径。
- *   2. `POST /accounts/export-json`：把内容交给界面，由界面弹系统「另存为」写盘。
- *      为了让用户能自己选保存位置，这条路躲不开（理由见 index.ts 里那个路由的注释）。
+ * 此函数只供 `exportAccountsToFile()` 在宿主侧写入备份文件时使用；
+ * HTTP API 不得返回此对象，因为记录包含可完整登录的明文凭证。
  */
 export function exportAccounts(): { version: number; exportedAt: string; warning: string; accounts: AccountRecord[] } {
   return {
@@ -475,9 +455,8 @@ export function exportAccounts(): { version: number; exportedAt: string; warning
 /**
  * 导出到**插件目录下的文件**并返回路径（`<web-login>/exports/accounts-<时间戳>.json`）。
  *
- * 这是回退路径：界面拿不到系统「另存为」（宿主未注入 File System Access、
- * 或弹框被平台拒绝）时用它，保证导出功能永不失效。
- * 优点是明文凭证不进 HTTP 响应体，只把**路径**回给界面。
+ * 这是唯一的账号备份出口：明文凭证不进 HTTP 响应体，
+ * 只把**路径与数量**回给界面；用户可在本机移动备份文件。
  */
 export function exportAccountsToFile(): { path: string; count: number } {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')

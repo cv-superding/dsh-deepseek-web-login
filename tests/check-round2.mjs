@@ -356,32 +356,33 @@ await test('复用会话仍在消费中时，并发请求不得回收它', async
   assert.deepEqual(deleted, ['sess-1'], '轮换掉的旧会话要归还')
 })
 
-await test('建流阶段已是 AdapterLlmError 时，不得被包成 TRANSPORT（会抹掉 AUTH/RATE_LIMIT）', async () => {
-  // ⚠️ 反向验证：在 openCompletion 的 catch 里去掉 `if (error instanceof AdapterLlmError) throw error`
-  //    → 这条变红（AUTH 被抹成 TRANSPORT，宿主会按"可重试的传输错误"去重试本该停下的情况）。
-  resetSessionReuse()
+await test('建流阶段的结构化错误不得被包成 TRANSPORT', async () => {
+  // ⚠️ 反向验证：移除 AdapterLlmError 直通后，授权/限流/账号限制类别会丢失。
   const { AdapterLlmError } = await import('../src/auth.ts')
-  const transport = {
-    createSession: async () => 'sess-auth',
-    powHeader: async () => {
-      throw new AdapterLlmError('登录态已失效', 'AUTH')
-    },
-  }
   setFetchImpl(async () => new Response('', { status: 200 }))
-  let thrown
-  try {
-    for await (const _ of streamWebCompletion(
-      authA,
-      { prompt: 'P', thinkingEnabled: false, modelType: 'default', idleTimeoutMs: 5_000, onDeleteSession: () => {} },
-      transport,
-    )) {
-      void _
+  for (const code of ['AUTH', 'RATE_LIMIT', 'ACCOUNT_RESTRICTED']) {
+    resetSessionReuse()
+    const transport = {
+      createSession: async () => `sess-${code}`,
+      powHeader: async () => {
+        throw new AdapterLlmError('结构化服务端错误', code)
+      },
     }
-  } catch (error) {
-    thrown = error
+    let thrown
+    try {
+      for await (const _ of streamWebCompletion(
+        authA,
+        { prompt: 'P', thinkingEnabled: false, modelType: 'default', idleTimeoutMs: 5_000, onDeleteSession: () => {} },
+        transport,
+      )) {
+        void _
+      }
+    } catch (error) {
+      thrown = error
+    }
+    assert.ok(thrown, `${code}: powHeader 抛错时必须向上抛`)
+    assert.equal(thrown.code, code, `${code}: 结构化错误码必须保留`)
   }
-  assert.ok(thrown, 'powHeader 抛错时必须向上抛（自证：确实走到了这条路径）')
-  assert.equal(thrown.code, 'AUTH', `结构化错误码必须保留，实际 ${thrown.code}`)
 })
 
 // ── 第二轮审计 N05（高）：WASM 下载失败只清编译缓存，失效地址阻断 discovery 恢复 ──

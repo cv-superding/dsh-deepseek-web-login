@@ -13,7 +13,8 @@
  *   - `Storage.getCookies`（cookie 串，免去 DPAPI 解密）
  *   - `Network.*` 事件里的 `/api/*` 真实请求头（authorization / x-hif-* / x-client-*）
  *   - `navigator.userAgent`（后续 API 请求要用同一个 UA）
- * 优点：真实浏览器不会被网页端判「使用环境异常」；也不依赖任何 Electron API。
+ * 登录路径读取浏览器实际的 UA 与请求头，不覆盖 UA、UA-CH 或页面身份标记；也不依赖 Electron API。
+ * 服务端仍可能识别或拒绝该方式，不能保证请求被接受。
  *
  * 踩坑记录（都已在代码里规避）：
  *   1) **必须用 `--remote-debugging-port=0`**：Windows 保留了大量端口区间
@@ -25,7 +26,7 @@
  *   3) 用**独立 profile**（`<DSH_HOME>/web-login/browser-profile`）：既避免和用户正在用的浏览器
  *      抢单实例（同 user-data-dir 会转发给已有实例、调试端口根本不起来），也让登录态可复用。
  */
-import { pickCookieMeta, type CookieMeta } from './cookies.ts'
+import { isDeepSeekCookieDomain, pickCookieMeta, type CookieMeta } from './cookies.ts'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -83,35 +84,21 @@ export function buildBrowserArgs(profileDir: string, url: string): string[] {
     // 别把用户的默认浏览器设置/会话搅进来
     '--no-service-autorun',
     '--disable-background-mode',
-    // ⚠️ 这里**故意不放** `--no-sandbox` —— 见 `transportExtraArgs()` 的说明。
-    //   本函数被**登录窗口**（可见真实浏览器，用户在里面手动登录）与
-    //   **请求代理**（headless 后台）共用；sandbox 只该关后者。
+    // 不覆盖 Chromium sandbox 设置；登录窗口和 headless 请求代理都保持默认 sandbox。
     url,
   ]
 }
 
 /**
- * 只给 **headless 请求代理**追加的启动参数（0.7.3）。
+ * Additional launch arguments for the **headless transport browser**.
  *
- * ## 为什么需要 `--no-sandbox`
- *
- * headless Chrome 在 Linux 上默认要 sandbox，而 Linux 上跑浏览器的人只有两种：
- * root（容器 / CI runner）或没有 user namespace 权限的普通用户 —— **两种都起不来**。
- * 症状伪装成「浏览器调试端口未就绪」（等满 25s 拿不到 `DevToolsActivePort`），
- * 看起来像超时、实际是启动失败 ⇒ **别去调大那个超时**，那只会掩盖真问题。
- *
- * ## 为什么只给传输层
- *
- * sandbox 是浏览器里跑第三方网页代码时的进程隔离。**登录窗口会加载 DeepSeek 的真实页面、
- * 用户还在里面手动输密码** —— 关掉它的 sandbox 才是真正扩大攻击面。
- * 传输层只请求 `about:blank` + 发 HTTP、**不加载任何第三方页面**，
- * 所以关掉它的 sandbox 换来的收益（Linux/CI 可用）大于代价。
- *
- * ⚠️ 若哪天登录窗口也要在 Linux 上跑，应在这里按 `headless` 判定，
- * **而不是把 flag 挪进 `buildBrowserArgs`**（那会连带关掉登录窗口的）。
+ * Chromium's sandbox stays enabled for both the visible login window and the
+ * headless transport browser. Environments where Chromium cannot initialize
+ * its sandbox (for example, some root/container setups) may therefore be
+ * unable to start the transport browser; do not bypass the sandbox here.
  */
 export function transportExtraArgs(): string[] {
-  return ['--no-sandbox']
+  return []
 }
 
 /** 解析 `<profile>/DevToolsActivePort`：第一行是端口；容忍 CRLF 与附带内容。 */
@@ -125,7 +112,7 @@ export function parseDevToolsActivePort(text: string): number | undefined {
 /** 从 CDP 的 cookie 列表拼出请求用的 cookie 串（只取 deepseek 域）。纯函数。 */
 export function buildCookieHeader(cookies: readonly any[]): string {
   return (cookies ?? [])
-    .filter((cookie) => cookie && typeof cookie.name === 'string' && String(cookie.domain ?? '').includes('deepseek'))
+    .filter((cookie) => cookie && typeof cookie.name === 'string' && isDeepSeekCookieDomain(cookie.domain))
     .map((cookie) => `${cookie.name}=${cookie.value}`)
     .join('; ')
 }
@@ -280,6 +267,11 @@ export class CdpClient {
     })
   }
 
+  /** 当前 CDP socket 是否仍保持连接；不依赖启动器子进程是否退出。 */
+  isConnected(): boolean {
+    return this.opened
+  }
+
   onEvent(listener: (method: string, params: any) => void): void {
     this.listeners.push(listener)
   }
@@ -418,7 +410,7 @@ export function isDeepSeekPage(target: any): boolean {
 }
 
 /** 等 CDP 的 HTTP 端点可用，返回调试端口。 */
-async function waitForDebugPort(
+export async function waitForDebugPort(
   profileDir: string,
   child: ChildProcess,
   timeoutMs: number,
@@ -428,7 +420,7 @@ async function waitForDebugPort(
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if (signal?.aborted) return undefined
-    if (child.exitCode !== null) return undefined
+    // 启动器可能在把 profile 交给已存在的浏览器实例后退出；只以端口和 HTTP 就绪为准。
     try {
       const port = parseDevToolsActivePort(readFileSync(portFile, 'utf8'))
       if (port) {
@@ -674,8 +666,8 @@ export async function browserLogin(options: BrowserLoginOptions = {}): Promise<B
         return { ok: false, reason: 'aborted', message: '已取消登录。' }
       }
       // R7（0.1.84）：用户关掉浏览器后，CDP 调用会一直抛错被内层 catch 吞掉，
-      // 循环要空转到 deadline 才退。看子进程退出码，提前结束。
-      if (child.exitCode !== null || child.killed) {
+      // 循环要及时结束。不要看启动器退出码：浏览器可能已接管 profile，CDP 连接才是事实。
+      if (!cdp.isConnected()) {
         cleanupBrowser()
         return { ok: false, reason: 'browser-closed', message: '浏览器已关闭，登录已取消。需要的话再点一次「浏览器窗口登录」即可。' }
       }
@@ -701,9 +693,8 @@ export async function browserLogin(options: BrowserLoginOptions = {}): Promise<B
           const cookies = await cdp.send('Storage.getCookies', {})
           const raw = cookies?.cookies ?? []
           cookie = buildCookieHeader(raw)
-          // 过滤条件与 buildCookieHeader 内**逐字一致**（都是 `includes('deepseek')`）——
-          // 元信息要描述的正是请求头上实际带的那批 cookie，不能多也不能少。
-          cookieMeta = pickCookieMeta(raw, (domain) => String(domain ?? '').includes('deepseek'))
+          // 元信息与 buildCookieHeader 使用同一个域名判据，描述请求头实际带上的 cookie。
+          cookieMeta = pickCookieMeta(raw, isDeepSeekCookieDomain)
         } catch {}
         const auth: WebAuth = {
           token,

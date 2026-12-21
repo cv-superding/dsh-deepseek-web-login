@@ -177,11 +177,10 @@ await test('P2-7 unwrapDsmlArguments：字符串形态 + 多键时不能静默�
 })
 
 // ── P3 凭据文件权限 ─────────────────────────────────────────
-await test('P3 credentials.json 走 0600 原子写（明文密码不该 0644 落地）', async () => {
-  const src = readFileSync(new URL('../src/relogin.ts', import.meta.url), 'utf8')
-  const bare = src.match(/writeFileSync\([^)]*credentialsPath/g) ?? []
-  assert.equal(bare.length, 0, `又退回裸 writeFileSync（无 0600）：${JSON.stringify(bare)}`)
-  assert.ok(src.includes('writeJsonAtomic(credentialsPath()'), '必须复用 accounts.ts 的 writeJsonAtomic（0600 + 失败清理）')
+await test('P3 credentials.json 复用 0600 原子写（失败时不丢旧凭证且清理临时文件）', async () => {
+  const src = readFileSync(new URL('../src/credentials.ts', import.meta.url), 'utf8')
+  assert.ok(src.includes('writeJsonAtomic(filePath(), store)'), '凭证文件应使用 accounts.ts 的共享安全写入器')
+  assert.ok(!src.includes('writeFileSync('), '避免维护第二套可能留下密码临时文件的实现')
 })
 
 // ── 汇总 ────────────────────────────────────────────────────

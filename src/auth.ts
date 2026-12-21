@@ -205,9 +205,10 @@ export function hasUsableAuth(auth: WebAuth | undefined): auth is WebAuth {
  * 代价不对等：漏拦只是白跑一轮请求（下面还有 AUTH 兜底），误拦是功能坏了。
  *
  * 实测会出现的几种失败串（见 probe.ts / index.ts 的写入点）：
- *  · `Authorization Failed (invalid token)`（401 响应体）
- *  · `users/current HTTP 401` / `HTTP 403`
+ *  · `Authorization Failed (invalid token)`（明确的授权响应体）
+ *  · `users/current HTTP 401`
  *  · `DeepSeek 网页授权失败：… —— 登录态已过期或无效，请…重新登录`
+ * `HTTP 403` 单独不构成授权失效证据：服务也会用它表示账号侧限制或拒绝访问。
  * 反例（**必须放行**）：`fetch failed`、`The operation was aborted due to timeout`、
  * `users/current HTTP 500`、`users/current HTTP 429`。
  */
@@ -217,8 +218,8 @@ export function isAuthFailureMessage(message: unknown): boolean {
   if (/authorization failed|invalid token|unauthori[sz]ed/i.test(text)) return true
   if (/授权失败/.test(text)) return true
   if (/登录(态|状态)?[^。；;]{0,8}(过期|失效|无效)/.test(text)) return true
-  // 明确的状态码形态：只认 "HTTP 401/403"，不认裸数字（免得把端口号之类认成授权失败）
-  return /HTTP\s*40[13]\b/i.test(text)
+  // 只有 401 足以单独判为授权失效；403 可能是账号侧限制，须有明确错误文案才算。
+  return /HTTP\s*401\b/i.test(text)
 }
 
 /**
@@ -362,9 +363,12 @@ export class AdapterLlmError extends Error {
   }
 }
 
-/** 把 HTTP 状态映射为稳定错误码（对齐 dsh-llm 默认可重试码表：SERVER/RATE_LIMIT/TIMEOUT/TRANSPORT）。 */
+/**
+ * 把 HTTP 状态映射为稳定错误码。
+ * 403 本身不足以证明凭证失效；调用方若有响应体，应再用明确错误内容细分。
+ */
 export function httpErrorCode(status: number): string {
-  if (status === 401 || status === 403) return 'AUTH'
+  if (status === 401) return 'AUTH'
   if (status === 429) return 'RATE_LIMIT'
   if (status === 402) return 'QUOTA'
   if (status >= 500) return 'SERVER'
