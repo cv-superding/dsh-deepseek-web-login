@@ -21,10 +21,12 @@ process.env.DSH_HOME = HOME
 
 const {
   TOKEN_RENEW_AFTER_MS,
+  credentialForAccount,
   credentialForDisplay,
   credentialsPath,
   maskLocalPart,
   readCredentialEntries,
+  rememberCredential,
   removeCredential,
   saveCredential,
   selectReloginTargets,
@@ -57,7 +59,7 @@ test('本地部分太短 ⇒ 不猜（返回 undefined）', () => {
   assert.equal(maskLocalPart('ab@gmail.com'), undefined)
   assert.equal(maskLocalPart('没有@的串'), undefined)
 })
-test('按脱敏名唯一匹配；对不上或发生碰撞时 fail-closed', () => {
+test('按脱敏名唯一匹配；对不上或发生凭证碰撞时 fail-closed', () => {
   const entries = [{ email: 'davidciwu33+w6@gmail.com', password: 'p' }]
   assert.equal(credentialForDisplay('davi*******+w6@gmail.com', entries)?.password, 'p')
   assert.equal(credentialForDisplay('DAVI*******+W6@GMAIL.COM', entries)?.password, 'p')
@@ -72,8 +74,71 @@ test('按脱敏名唯一匹配；对不上或发生碰撞时 fail-closed', () =>
   assert.equal(credentialForDisplay('davi*******+w6@gmail.com', collision), undefined)
 })
 
+test('另一个没有保存密码的账号也会让脱敏显示匹配失效', () => {
+  clearAllCredentials()
+  const display = 'davi*******+w6@gmail.com'
+  const entries = [{ email: 'davidciwu33+w6@gmail.com', password: 'saved-password' }]
+  const accounts = [
+    { id: 'acc_saved', user: { display } },
+    { id: 'acc_unsaved', user: { display } },
+  ]
+  assert.equal(credentialForDisplay(display, entries, accounts), undefined)
+  assert.equal(credentialForAccount('acc_saved', undefined, display, entries, accounts), undefined)
+  assert.deepEqual(
+    selectReloginTargets({ accounts, entries }),
+    [],
+    'one saved email cannot be assigned to either colliding account by its masked display',
+  )
+})
+
+test('旧版脱敏凭据没有已验证 serverId 时不允许自动重登', () => {
+  clearAllCredentials()
+  saveCredential('legacy-account', 'davidciwu33+w6@gmail.com', 'legacy-password')
+  const entries = readCredentialEntries()
+  const account = { id: 'legacy-account', user: { display: 'davi*******+w6@gmail.com' } }
+  assert.equal(credentialForAccount(account.id, undefined, account.user.display, entries, [account]), undefined)
+  assert.deepEqual(selectReloginTargets({ accounts: [account], entries }), [])
+})
+
+test('已有账号绑定与当前 serverId 不一致时不回退到旧版脱敏凭据', () => {
+  clearAllCredentials()
+  assert.equal(
+    rememberCredential(
+      { email: 'davidciwu33+w6@gmail.com', password: 'bound-password' },
+      { ok: true, user: { id: 'server-user-a', display: 'davi*******+w6@gmail.com' } },
+      'acc-bound',
+    ),
+    true,
+  )
+  saveCredential('legacy-account', 'davidciwu34+w6@gmail.com', 'legacy-password')
+  const entries = readCredentialEntries()
+  const account = { id: 'acc-bound', serverId: 'server-user-b', user: { display: 'davi*******+w6@gmail.com' } }
+  assert.equal(credentialForAccount(account.id, account.serverId, account.user.display, entries, [account]), undefined)
+})
+
+test('remember=true 的凭据只在校验成功并返回身份后保存', () => {
+  clearAllCredentials()
+  const credentials = { email: 'davidciwu33+w6@gmail.com', password: 'remember-me' }
+  assert.equal(rememberCredential(credentials, { ok: false, user: { id: 'server-user' } }, 'acc_1'), false)
+  assert.equal(readCredentialEntries().length, 0, '校验失败时不可回退到邮箱 key')
+  assert.equal(rememberCredential(credentials, { ok: true }, 'acc_1'), false)
+  assert.equal(readCredentialEntries().length, 0, 'ok 但没有返回用户身份时也不可保存')
+
+  assert.equal(
+    rememberCredential(credentials, { ok: true, user: { id: 'server-user-1', display: 'davi*******+w6@gmail.com' } }, 'acc_1'),
+    true,
+  )
+  const entries = readCredentialEntries()
+  const accounts = [{ id: 'acc_1', serverId: 'server-user-1', user: { display: 'davi*******+w6@gmail.com' } }]
+  assert.deepEqual(entries, [], 'verified account-id secrets must not become masked-email fallback candidates')
+  assert.equal(credentialForAccount('acc_1', 'server-user-1', accounts[0].user.display, entries, accounts)?.password, 'remember-me')
+  assert.equal(credentialForAccount('acc_1', 'different-server-user', accounts[0].user.display, entries, accounts), undefined)
+  assert.equal(credentialForAccount('acc_1', 'server-user-1', accounts[0].user.display, entries)?.password, 'remember-me')
+})
+
 // ── 凭证读写（原子、大小写不敏感去重、坏文件不崩） ──────────────────────────
 test('写入 / 读取 / 去重 / 删除', () => {
+  clearAllCredentials()
   saveCredential('a@x.com', 'p1')
   saveCredential('b@x.com', 'p2')
   saveCredential('A@X.com', 'p3') // 大小写不同 = 同一条，覆盖
@@ -105,9 +170,9 @@ test('只挑"已失效 / 快到期"的（自动续期用 onlyStale）', () => {
   const targets = selectReloginTargets({
     accounts: [
       // 已失效
-      { id: 'a', capturedAt: minutesAgo(130), lastVerifyError: { at: minutesAgo(5) }, user: { display: 'davi*******+w4@gmail.com' } },
+      { id: 'a', serverId: 'server-a', capturedAt: minutesAgo(130), lastVerifyError: { at: minutesAgo(5) }, user: { display: 'davi*******+w4@gmail.com' } },
       // 快到期（>100 分钟）
-      { id: 'b', capturedAt: minutesAgo(110), user: { display: 'zana********w68@gmail.com' } },
+      { id: 'b', serverId: 'server-b', capturedAt: minutesAgo(110), user: { display: 'zana********w68@gmail.com' } },
     ],
     entries: creds,
     now,
@@ -119,7 +184,7 @@ test('只挑"已失效 / 快到期"的（自动续期用 onlyStale）', () => {
 })
 test('还新鲜的号不挑（自动续期不该白跑浏览器）', () => {
   const targets = selectReloginTargets({
-    accounts: [{ id: 'c', capturedAt: minutesAgo(10), user: { display: 'davi*******+w4@gmail.com' } }],
+    accounts: [{ id: 'c', serverId: 'server-c', capturedAt: minutesAgo(10), user: { display: 'davi*******+w4@gmail.com' } }],
     entries: creds,
     now,
     onlyStale: true,
@@ -128,7 +193,7 @@ test('还新鲜的号不挑（自动续期不该白跑浏览器）', () => {
 })
 test('手动「一键重登」= 全刷（不看到期没到期）', () => {
   const targets = selectReloginTargets({
-    accounts: [{ id: 'c', capturedAt: minutesAgo(10), user: { display: 'davi*******+w4@gmail.com' } }],
+    accounts: [{ id: 'c', serverId: 'server-c', capturedAt: minutesAgo(10), user: { display: 'davi*******+w4@gmail.com' } }],
     entries: creds,
     now,
   })
@@ -175,13 +240,13 @@ test('清除当前账号密码时，也能精确删除旧版按脱敏邮箱存�
   assert.ok(start >= 0 && end > start, '凭据清除路由应保持可定位')
   const route = src.slice(start, end)
   assert.ok(route.includes('readAccount(activeId)'), '清除旧格式凭据需要读取当前账号标识')
-  assert.ok(route.includes('credentialForDisplay('), '只按精确脱敏身份定位，不许清除任意账号密码')
+  assert.ok(route.includes('credentialForAccount('), '只按经账号身份绑定的凭据定位，不许清除任意账号密码')
 })
 test('index.ts 真的接上了：自动重登 + 一键重登 + 定时检查读开关', () => {
   const src = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8')
   assert.ok(src.includes('autoReloginOne('), '必须定义/调用 autoReloginOne')
   assert.ok(src.includes("route === '/login/relogin-all'"), '必须有一键重登路由')
-  assert.ok(/credentialForDisplay\(target\.user\?\.display\)/.test(src), '单条重登要先按脱敏名找凭证')
+  assert.ok(/credentialForAccount\(target\.id, target\.serverId, target\.user\?\.display/.test(src), '单条重登要优先按 verified account id 找凭证')
   assert.ok(
     /setInterval\([\s\S]{0,1200}?readGateSettings\(\)\?\.autoRelogin !== true/.test(src),
     '定时检查必须每轮重读设置（否则开关要重启才生效）',
@@ -202,16 +267,17 @@ test('浏览器登录记住密码按捕获完成后的账号 id 保存，不覆�
   assert.ok(start >= 0 && end > start, '浏览器登录路由应保持可定位')
   const route = src.slice(start, end)
   const commitAt = route.indexOf('const commit = commitCapturedAuth(commitAuth)')
-  const saveAt = route.indexOf('saveLoginCredential(')
-  assert.ok(commitAt >= 0 && saveAt > commitAt, '必须先提交并识别本次捕获账号，再保存密码')
-  assert.match(route.slice(saveAt - 180, saveAt + 40), /commit\.recordId/, '密码别名必须绑定本次提交的账号 id')
+  const saveAt = route.indexOf('rememberCredential(')
+  assert.ok(commitAt >= 0 && saveAt > commitAt, '必须先提交并识别本次捕获账号，再尝试保存密码')
+  assert.match(route.slice(saveAt, saveAt + 100), /check\s*\?\?\s*\{\}/, '保存函数必须接收校验结果，且不能在缺少校验时降级')
+  assert.match(route.slice(saveAt, saveAt + 100), /commit\.recordId/, '密码别名必须绑定本次提交的账号 id')
 })
 test('一键重登按当前账号的已验证显示身份匹配密码，不使用账号 id 别名兜底', () => {
   const src = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8')
   const start = src.indexOf("route === '/login/browser'")
   const end = src.indexOf("route === '/login/external'", start)
   const route = src.slice(start, end)
-  assert.match(route, /freshBody\?\.useSaved === true \? credentialForDisplay\(activeRecord\?\.user\?\.display\) : undefined/)
+  assert.match(route, /freshBody\?\.useSaved === true && activeRecord[\s\S]{0,220}?credentialForAccount\(/)
   assert.ok(!route.includes('loadCredential(activeAccountId()'), '账号 id 不能单独作为密码归属证明')
   assert.ok(!route.includes('anyCredential()'), '不能在活动账号无匹配密码时猜用其它账号')
 })

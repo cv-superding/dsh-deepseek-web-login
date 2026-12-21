@@ -24,8 +24,11 @@ import { join } from 'node:path'
 
 import {
   clearCredential as clearSavedCredential,
+  hasVerifiedCredentialBinding,
   listSavedCredentials,
+  loadVerifiedCredential,
   saveCredential as saveSavedCredential,
+  saveVerifiedCredential,
 } from './credentials.ts'
 import { webLoginDir } from './paths.ts'
 
@@ -33,6 +36,12 @@ export interface CredentialEntry {
   /** 完整邮箱（服务端只给我们脱敏串，这里是我们自己存的原文）。 */
   email: string
   password: string
+}
+
+export interface CredentialAccountLike {
+  id: string
+  serverId?: string
+  user?: { display?: string } | null
 }
 
 /** 凭证文件的绝对路径。 */
@@ -60,7 +69,10 @@ export function maskLocalPart(email: string): string | undefined {
 
 /** 统一读取 credentials.ts 管理的凭据；旧版 entries 格式由该模块兼容迁移。 */
 export function readCredentialEntries(): CredentialEntry[] {
-  return listSavedCredentials().map(({ email, password }) => ({ email, password }))
+  // Verified account-id secrets must never be demoted to masked-email fallback candidates.
+  return listSavedCredentials()
+    .filter((entry) => !entry.verifiedUserId)
+    .map(({ email, password }) => ({ email, password }))
 }
 
 /** 写入共享凭据库。note 仅为兼容旧调用方保留，不持久化到密码文件。 */
@@ -95,20 +107,56 @@ export function removeCredential(email: string): boolean {
 export function credentialForDisplay(
   display: string | undefined,
   entries: readonly CredentialEntry[] = readCredentialEntries(),
+  accounts?: readonly CredentialAccountLike[],
 ): CredentialEntry | undefined {
   const needle = (display ?? '').trim().toLowerCase()
   if (!needle) return undefined
+  if (accounts) {
+    const identityMatches = accounts.filter((account) => account.user?.display?.trim().toLowerCase() === needle)
+    // A missing or colliding account roster cannot establish that this masked display is unique.
+    if (identityMatches.length !== 1) return undefined
+  }
   const matches = entries.filter((entry) => maskLocalPart(entry.email)?.toLowerCase() === needle)
   // Masked identities can collide; choosing the first email would risk logging into another account.
   return matches.length === 1 ? matches[0] : undefined
 }
 
+/** Prefer the exact local-account / verified-server-user binding; use masked display only as a unique fallback. */
+export function credentialForAccount(
+  accountId: string,
+  verifiedUserId: string | undefined,
+  display: string | undefined,
+  entries: readonly CredentialEntry[] = readCredentialEntries(),
+  accounts?: readonly CredentialAccountLike[],
+): CredentialEntry | undefined {
+  if (!verifiedUserId) return undefined
+  const bound = loadVerifiedCredential(accountId, verifiedUserId)
+  if (bound) return { email: bound.email, password: bound.password }
+  // A binding under this local account id that points at another verified user is
+  // evidence of an identity mismatch; never fall back to a legacy masked email.
+  if (hasVerifiedCredentialBinding(accountId)) return undefined
+  if (!accounts) return undefined
+  const owner = accounts.filter((account) => account.id === accountId && account.serverId === verifiedUserId)
+  if (owner.length !== 1) return undefined
+  return credentialForDisplay(display, entries, accounts)
+}
+
+/** Store a remembered password only after successful validation returned a server user id. */
+export function rememberCredential(
+  credentials: CredentialEntry,
+  validation: { ok?: boolean; user?: { id?: string; display?: string } },
+  accountId: string | undefined,
+): boolean {
+  const verifiedUserId = validation?.user?.id?.trim()
+  if (validation?.ok !== true || !verifiedUserId || !accountId?.trim()) return false
+  saveVerifiedCredential(accountId, verifiedUserId, credentials)
+  return true
+}
+
 /** 账号侧需要的最小信息（只取判据用得到的字段，方便单测构造）。 */
-export interface ReloginAccountLike {
-  id: string
+export interface ReloginAccountLike extends CredentialAccountLike {
   capturedAt?: string
   lastVerifyError?: { at?: string } | null
-  user?: { display?: string } | null
 }
 
 export interface ReloginTarget {
@@ -142,7 +190,13 @@ export function selectReloginTargets(input: {
   const now = input.now ?? Date.now()
   const out: ReloginTarget[] = []
   for (const account of input.accounts) {
-    const entry = credentialForDisplay(account.user?.display, input.entries)
+    const entry = credentialForAccount(
+      account.id,
+      account.serverId,
+      account.user?.display,
+      input.entries,
+      input.accounts,
+    )
     if (!entry) continue
     const expired = Boolean(account.lastVerifyError)
     const born = account.capturedAt ? Date.parse(account.capturedAt) : Number.NaN

@@ -13,7 +13,8 @@
  *   - `Storage.getCookies`（cookie 串，免去 DPAPI 解密）
  *   - `Network.*` 事件里的 `/api/*` 真实请求头（authorization / x-hif-* / x-client-*）
  *   - `navigator.userAgent`（后续 API 请求要用同一个 UA）
- * 优点：真实浏览器不会被网页端判「使用环境异常」；也不依赖任何 Electron API。
+ * 登录路径读取浏览器实际的 UA 与请求头，不覆盖 UA、UA-CH 或页面身份标记；也不依赖 Electron API。
+ * 服务端仍可能识别或拒绝该方式，不能保证请求被接受。
  *
  * 踩坑记录（都已在代码里规避）：
  *   1) **必须用 `--remote-debugging-port=0`**：Windows 保留了大量端口区间

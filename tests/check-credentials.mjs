@@ -18,9 +18,12 @@ const {
   clearAllCredentials,
   clearCredential,
   hasSavedCredential,
+  hasVerifiedCredentialBinding,
   listSavedCredentials,
   loadCredential,
+  loadVerifiedCredential,
   saveCredential,
+  saveVerifiedCredential,
 } =
   await import('../src/credentials.ts')
 
@@ -55,6 +58,15 @@ await test('空邮箱/空密码不写（防把半截表单存成"记住的密码
   saveCredential('acc_bad2', { email: 'x@y.com', password: '' })
   assert.equal(loadCredential('acc_bad'), undefined)
   assert.equal(loadCredential('acc_bad2'), undefined)
+})
+
+await test('已验证的账号凭据按本地账号 id 与服务端用户 id 绑定', () => {
+  clearAllCredentials()
+  saveVerifiedCredential('acc_verified', 'server-user-1', { email: 'verified@example.com', password: 'secret' })
+  assert.equal(loadVerifiedCredential('acc_verified', 'server-user-1')?.password, 'secret')
+  assert.equal(loadVerifiedCredential('acc_verified', 'server-user-2'), undefined)
+  assert.equal(loadVerifiedCredential('another-account', 'server-user-1'), undefined)
+  assert.equal(hasVerifiedCredentialBinding('acc_verified'), true)
 })
 
 await test('文件权限 0600（POSIX 上必须是，Windows 上跳过）', () => {

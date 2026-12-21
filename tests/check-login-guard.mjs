@@ -1,8 +1,7 @@
 /**
  * 登录熔断（`src/login-guard.ts`）。
  *
- * 现场：站点对**环境**做了限制（"由于违规次数过多，你的账户已被临时停用"），
- * 用户会一直点登录，每点一次都加重判定。这里守三件事：
+ * 这里仅验证本机的连续失败冷却；它不推断服务端限制的原因或解除时间：
  *  ① 阈值与时长（3 次→30 分钟，5 次→6 小时）；
  *  ② 成功清零；
  *  ③ 落盘 + 到期自动解锁（重启不忘、也不能永不解除）。
@@ -45,7 +44,9 @@ await test('连续失败 3 次 ⇒ 冷却 30 分钟，且文案说清"别再点"
   assert.equal(decision.allowed, false, '第 3 次该进入冷却')
   assert.equal(decision.waitMinutes, 30)
   assert.match(decision.message ?? '', /冷却/, '必须告诉用户在冷却')
-  assert.match(decision.message ?? '', /继续尝试只会加重/, '必须明确劝阻重试')
+  assert.match(decision.message ?? '', /本机登录冷却/, '必须说明这是本地冷却')
+  assert.match(decision.message ?? '', /停止重试并遵循服务方提示/, '服务端拒绝时应建议停止并遵循提示')
+  assert.doesNotMatch(decision.message ?? '', /(?:请|建议)(?:更换|换)(?:网络|账号)|换号继续/, '不得建议换网络或账号绕过拒绝')
 })
 
 await test('冷却期内不允许；到期自动解锁', () => {

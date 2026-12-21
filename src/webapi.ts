@@ -157,29 +157,18 @@ export function envelopeError(json: any): { code: number; msg: string } | undefi
 }
 
 /**
- * 账号被临时限制判定（实测 2026-09-11）：
- *   {"code":0,"data":{"biz_code":5,"biz_msg":"user is muted",
- *                     "biz_data":{"is_muted":1,"mute_until":1789173841.894}}}
- * 这是**服务端对账号的限制**（免费网页端对高频自动化调用的静默限流），不是插件 bug：
- * 登录态有效、建会话也成功，只有 completion 被拒。必须把解除时间明确告诉用户，
- * 并且**不要空转重试** —— 否则每一轮都白发请求，还可能延长限制。
+ * 识别服务端标记的账号限制：`biz_code=5` 或明确的 `user is muted` 文案。
+ * 该判据不推断触发原因或限制时长；仅当信封提供有效 `mute_until` 时记录解除时间。
+ * 这类拒绝不自动重试，也不触发账号切换。
  */
 export function isMutedError(biz: { code?: number; msg?: string } | undefined): boolean {
   return biz?.code === 5 || /user\s+is\s+muted|account\s+is\s+muted/i.test(String(biz?.msg ?? ''))
 }
 
 /**
- * 账号被**永久封禁**：`biz_code=10` / `USER_IS_BANNED`。
- *
- * 与 `muted`（5，带 `mute_until`、几周后自己会好）的区别只在「会不会自己恢复」；
- * 处理路径相同（换号能接着干），但**文案必须分开** —— 用户看到「临时禁言」和
- * 「永久封禁」该做的事完全不同。
- *
- * 实测文案族（2026-11）：
- *   - 「由于违规次数过多，你的账户已被临时停用」
- *   - `Due to violation of user policies, your account has been suspended until …`
- *
- * ⚠️ 别把这两条的**字面**当判据写死：上游话术会改。码优先，文案只作兜底。
+ * 识别服务端标记的封禁类账号限制：`biz_code=10`、`USER_IS_BANNED` 或明确的限制文案。
+ * 该判据不推断触发原因、是否永久或解除时间；收到此类响应时停止，不切换账号继续请求。
+ * 文案只作兜底判据，服务端业务码优先。
  */
 export function isBannedError(biz: { code?: number; msg?: string } | undefined): boolean {
   if (biz?.code === 10) return true
@@ -188,9 +177,12 @@ export function isBannedError(biz: { code?: number; msg?: string } | undefined):
 }
 
 /** Service reports a device-level restriction; do not change identity or retry to work around it. */
+function hasDeviceRiskSignal(value: unknown): boolean {
+  return /RISK_DEVICE_DETECTED|risk(?:y)?[\s_-]+device|device[\s_-]+risk/i.test(String(value ?? ''))
+}
+
 export function isRiskDeviceError(biz: { code?: number; msg?: string } | undefined): boolean {
-  if (biz?.code === 11) return true
-  return /RISK_DEVICE_DETECTED|risky?\s+device/i.test(String(biz?.msg ?? ''))
+  return biz?.code === 11 || hasDeviceRiskSignal(biz?.msg)
 }
 
 /** 从响应信封里读出解除限制的时间（ms）；读不到返回 undefined。 */
@@ -217,6 +209,9 @@ export function classifyHttpFailure(
   } catch {}
   const biz = envelopeError(json)
   const message = biz?.msg ?? body
+  // Device risk outranks text-based auth/restriction heuristics. It is a distinct, non-retryable
+  // service decision and must never be converted into AUTH failover or session retirement.
+  if (isRiskDeviceError(biz) || hasDeviceRiskSignal(body)) return { code: 'DEVICE_RISK' }
   const banned = isBannedError(biz ?? { msg: message })
   const muted = isMutedError(biz ?? { msg: message })
   const throttled = isThrottled(message)
@@ -473,30 +468,39 @@ export function isInvalidRefFileError(biz: { code: number; msg?: string } | unde
   return !!biz && biz.code === 9 && /ref\s*file/i.test(String(biz.msg ?? ''))
 }
 
-function bizErrorMessage(code: number, msg: string): string {
+function bizErrorMessage(code: number, msg = ''): string {
+  if (isInvalidSessionError({ code, msg })) return 'DeepSeek 网页端会话已失效（invalid chat session id）'
+  if (isInvalidRefFileError({ code, msg })) return 'DeepSeek 网页端拒绝了文件引用（invalid ref file id）'
   if (code === 40003 || code === 40001) {
-    return `DeepSeek 网页授权失败：${msg} —— 登录态已过期或无效，请到「设置 → DeepSeek 网页登录」重新登录`
+    return 'DeepSeek 网页授权失败（Authorization Failed）：登录态可能已过期或无效，请到「设置 → DeepSeek 网页登录」重新登录'
   }
-  // 防御：40029 已被信封路径的 throttled 判据接住，正常走不到这里 ——
-  // 留着是怕将来有人只动了判据、忘同步文案，至少文案口径还是对的。
-  if (code === 40029) return '网页版限流：发得太频繁，稍后自动重试'
-  /**
-   * 🔴 2026-11-04（用户实测）：`40303 CHALLENGE_REQUIRED`。
-   *
-   * 它**不是**"PoW 没算" —— 走到这里的请求都已经带着页面内解出来的 `x-ds-pow-response`
-   * （算不出来会先抛 TRANSPORT，不会落到业务码）。这是站点的**第二道挑战**：
-   * 账号被行为特征标记后，要求一次**人机验证**。自动重试没有意义（验证得人来过），
-   * 所以这里保持不可重试，只把「用户该干什么」写清楚 —— 原文案只有一串英文，等于没说。
-   */
+  // 防御：40029 已被信封路径的 throttled 判据接住，正常走不到这里。
+  if (code === 40029) return '网页版限流：请求过于频繁'
   if (code === 40303) {
-    return (
-      '站点要求人机验证（code 40303 CHALLENGE_REQUIRED）—— 工具调用/PoW 都已通过，这是风控追加的挑战。' +
-      '处理：① 到「设置 → DeepSeek 网页登录」点「浏览器窗口登录」打开窗口，手工把验证过掉，再回来重试；' +
-      '② 仍然不行就停 10~30 分钟别再发请求（请求密度本身就是触发条件）；' +
-      '③ 或者在「账号库」里换一个号试。'
-    )
+    return '站点要求人机验证。请遵循服务方提供的验证指引；如验证被拒绝，请停止请求。'
   }
-  return `DeepSeek 网页端错误（code ${code}）：${msg}`
+  if (code === 11) return riskDeviceMessage()
+  if (code === 10) return bannedMessage()
+  if (code === 5) return mutedMessage(undefined)
+  if (code === 9) return 'DeepSeek 网页端拒绝了文件引用（code 9）'
+  // Business text is untrusted server content and is intentionally never copied into errors.
+  return `DeepSeek 网页端错误（code ${code}）`
+}
+
+function httpFailureLabel(code: string): string {
+  switch (code) {
+    case 'AUTH': return 'authorization failure'
+    case 'ACCOUNT_RESTRICTED': return 'account restriction'
+    case 'DEVICE_RISK': return 'device-risk restriction'
+    case 'RATE_LIMIT': return 'rate limited'
+    case 'SERVER': return 'server error'
+    case 'QUOTA': return 'quota response'
+    default: return 'provider error'
+  }
+}
+
+function httpFailureMessage(operation: string, status: number, code: string): string {
+  return `${operation} failed (HTTP ${status}; ${httpFailureLabel(code)})`
 }
 
 // ── PoW 求解 ──────────────────────────────────────────────
@@ -900,7 +904,7 @@ export async function createPowHeader(auth: WebAuth, targetPath: string, signal?
     const retryAfter = parseRetryAfterMs(resp.headers.get('retry-after'))
     const failure = classifyHttpFailure(resp.status, text)
     throw new AdapterLlmError(
-      `DeepSeek PoW challenge failed (HTTP ${resp.status})${text ? `: ${text.slice(0, 160)}` : ''}`,
+      httpFailureMessage('DeepSeek PoW challenge', resp.status, failure.code),
       failure.code,
       {
         status: resp.status,
@@ -985,7 +989,7 @@ export async function uploadImageFile(
   if (!resp.ok) {
     const failure = classifyHttpFailure(resp.status, text)
     throw new AdapterLlmError(
-      `DeepSeek 图片上传失败 (HTTP ${resp.status})${text ? `: ${text.slice(0, 160)}` : ''}`,
+      httpFailureMessage('DeepSeek 图片上传', resp.status, failure.code),
       failure.code,
       {
         status: resp.status,
@@ -994,7 +998,7 @@ export async function uploadImageFile(
     )
   }
   const biz = envelopeError(json)
-  if (biz) throw new AdapterLlmError(`DeepSeek 图片上传被拒（code ${biz.code}）：${biz.msg}`, bizErrorCode(biz.code), { status: resp.status })
+  if (biz) throw new AdapterLlmError(bizErrorMessage(biz.code, biz.msg), bizErrorCode(biz.code), { status: resp.status })
   const fileId = json?.data?.biz_data?.id ?? json?.data?.id
   if (typeof fileId !== 'string' || !fileId) {
     throw new AdapterLlmError('DeepSeek 图片上传未返回 file_id', 'MALFORMED_RESPONSE', { status: resp.status })
@@ -1022,7 +1026,7 @@ export async function createChatSession(auth: WebAuth, signal?: AbortSignal): Pr
     const retryAfter = parseRetryAfterMs(resp.headers.get('retry-after'))
     const failure = classifyHttpFailure(resp.status, text)
     throw new AdapterLlmError(
-      `DeepSeek session create failed (HTTP ${resp.status})${text ? `: ${text.slice(0, 160)}` : ''}`,
+      httpFailureMessage('DeepSeek session create', resp.status, failure.code),
       failure.code,
       {
         status: resp.status,
@@ -1657,7 +1661,12 @@ export function classifyAuthEnvelope(json: unknown): { ok: true } | { ok: false;
   // 业务码必须是**数值**：字符串 "401" 这种错型信封不能当成功
   if (typeof obj.code !== 'number') return fail('users/current 缺少数值业务码（形状不符）')
   const bizError = envelopeError(obj)
-  if (bizError) return fail(bizError.msg)
+  if (bizError) {
+    const label = bizErrorCode(bizError.code) === 'AUTH'
+      ? 'Authorization Failed'
+      : `users/current returned a business error (code ${bizError.code})`
+    return fail(label)
+  }
   if (obj.code !== 0 || !obj.data || typeof obj.data !== 'object' || Array.isArray(obj.data)) {
     return fail('users/current 缺少用户数据（形状不符）')
   }
@@ -1742,10 +1751,14 @@ export async function validateAuth(
           limit: { muted: true, ...(failure.mutedUntilMs !== undefined ? { untilMs: failure.mutedUntilMs } : {}) },
         }
       }
+      if (failure.code === 'DEVICE_RISK') {
+        return { ok: false, error: riskDeviceMessage(), errorCode: 'DEVICE_RISK' }
+      }
       return {
         ok: false,
         // Probe rechecks mark credentials stale only when this 403 is explicitly an auth failure.
         error: failure.code === 'AUTH' ? 'users/current HTTP 403: Authorization Failed' : 'users/current HTTP 403',
+        ...(failure.code === 'AUTH' ? { errorCode: 'AUTH' } : {}),
       }
     }
     return { ok: false, error: `users/current HTTP ${resp.status}` }
@@ -3255,17 +3268,17 @@ async function openCompletion(
         signal,
       })
     } catch (error: any) {
-      // Only an unknown network outcome retires the session. Explicit auth, rate-limit, and
-      // account-restriction responses reject the request without invalidating this DSH session.
+      // Only an unknown network outcome retires the session. Explicit auth, rate-limit,
+      // account-restriction, and device-risk responses never invalidate this DSH session.
       const rejected =
         error instanceof AdapterLlmError &&
-        (error.code === 'AUTH' || error.code === 'RATE_LIMIT' || error.code === 'ACCOUNT_RESTRICTED')
+        (error.code === 'AUTH' || error.code === 'RATE_LIMIT' || error.code === 'ACCOUNT_RESTRICTED' || error.code === 'DEVICE_RISK')
       if (rejected) keepIds?.add(sessionId)
       else {
         retireSession(sessionId)
         params.onDeleteSession?.(sessionId)
       }
-      // Preserve structured auth, rate-limit, and account-restriction errors instead of wrapping them as TRANSPORT.
+      // Preserve structured auth, rate-limit, account-restriction, and device-risk errors instead of wrapping them as TRANSPORT.
       if (error instanceof AdapterLlmError) throw error
       if (params.signal?.aborted) throw new AdapterLlmError('DeepSeek web request aborted by caller', 'ABORTED', { cause: error })
       throw new AdapterLlmError(`DeepSeek web request failed: ${error?.message ?? error}`, 'TRANSPORT', { cause: error })
@@ -3281,11 +3294,13 @@ async function openCompletion(
           ? ' —— 网页登录态可能已过期，请到「设置 → DeepSeek 网页登录」重新登录'
           : code === 'ACCOUNT_RESTRICTED'
             ? ' —— 账号受到服务端限制，请停止请求并遵循服务方提示'
-            : code === 'RATE_LIMIT'
-              ? ' —— 网页版限流'
-              : ''
-      // Explicit auth, rate-limit, and account-restriction responses do not invalidate the DSH session.
-      if (code === 'AUTH' || code === 'RATE_LIMIT' || code === 'ACCOUNT_RESTRICTED') keepIds?.add(sessionId)
+            : code === 'DEVICE_RISK'
+              ? ` —— ${riskDeviceMessage()}`
+              : code === 'RATE_LIMIT'
+                ? ' —— 网页版限流'
+                : ''
+      // Explicit auth, rate-limit, account-restriction, and device-risk responses do not invalidate the DSH session.
+      if (code === 'AUTH' || code === 'RATE_LIMIT' || code === 'ACCOUNT_RESTRICTED' || code === 'DEVICE_RISK') keepIds?.add(sessionId)
       else {
         retireSession(sessionId)
         params.onDeleteSession?.(sessionId)
@@ -3296,18 +3311,19 @@ async function openCompletion(
       const authRetryAfterMs =
         code === 'AUTH' ? (canFailover('auth') ? AUTH_FAILOVER_RETRY_MS : AUTH_GIVEUP_RETRY_MS) : undefined
       const providerRetryAfterMs =
-        code === 'RATE_LIMIT'
-          ? Math.max(THROTTLE_RETRY_MS, retryAfter ?? 0)
-          : retryAfter ?? authRetryAfterMs
+        code === 'DEVICE_RISK'
+          ? undefined
+          : code === 'RATE_LIMIT'
+            ? Math.max(THROTTLE_RETRY_MS, retryAfter ?? 0)
+            : retryAfter ?? authRetryAfterMs
       throw new AdapterLlmError(
-        `DeepSeek web completion failed (HTTP ${resp.status})${text ? `: ${text.slice(0, 200)}` : ''}${hint}`,
+        `${httpFailureMessage('DeepSeek web completion', resp.status, code)}${hint}`,
         code,
         {
           status: resp.status,
           ...(failure.mutedUntilMs !== undefined ? { mutedUntilMs: failure.mutedUntilMs } : {}),
           // Retry-After 是最短等待时间；限流至少等本地退避档，避免缺头时落回快速默认重试。
           ...(providerRetryAfterMs !== undefined ? { providerRetryAfterMs } : {}),
-          cause: new Error(text),
         },
       )
     }
@@ -3353,7 +3369,7 @@ async function openCompletion(
     const failureCode = !biz
       ? 'MALFORMED_RESPONSE'
       : riskDevice
-        ? 'PROVIDER_ERROR'
+        ? 'DEVICE_RISK'
         : muted
           ? 'ACCOUNT_RESTRICTED'
           : busy || throttled
@@ -3392,7 +3408,7 @@ async function openCompletion(
           },
         )
       : new AdapterLlmError(
-          `DeepSeek 网页端返回了非流式响应（content-type: ${contentType || 'unknown'}）：${text.slice(0, 200)}`,
+          `DeepSeek 网页端返回了非流式响应（HTTP ${resp.status}）`,
           'MALFORMED_RESPONSE',
           { status: resp.status },
         )

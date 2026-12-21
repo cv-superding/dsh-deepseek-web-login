@@ -20,6 +20,8 @@ import { webLoginDir } from './paths.ts'
 export interface SavedCredentials {
   email: string
   password: string
+  /** 服务端用户 id，仅由成功校验后的账号 id 别名携带。 */
+  verifiedUserId?: string
   /** 最后一次使用/保存的时间（ISO）。仅展示用。 */
   savedAt?: string
 }
@@ -46,6 +48,9 @@ function readStore(): Store {
       store[key] = {
         email,
         password: value.password,
+        ...(typeof value.verifiedUserId === 'string' && value.verifiedUserId.trim()
+          ? { verifiedUserId: value.verifiedUserId.trim() }
+          : {}),
         ...(typeof value.savedAt === 'string' ? { savedAt: value.savedAt } : {}),
       }
     }
@@ -89,6 +94,42 @@ export function loadCredential(key: string | undefined, expectedEmail?: string):
   if (!emailKey && !expected) return undefined
   const email = emailKey ? normalizedKey : expected
   return listSavedCredentials().find((item) => item.email.toLowerCase() === email)
+}
+
+/** 只读由已验证服务端身份绑定的账号 id 凭据；不通过邮箱别名回退。 */
+export function loadVerifiedCredential(
+  accountId: string | undefined,
+  verifiedUserId: string | undefined,
+): SavedCredentials | undefined {
+  const key = accountId?.trim()
+  const userId = verifiedUserId?.trim()
+  if (!key || !userId) return undefined
+  const hit = readStore()[key]
+  return hit?.verifiedUserId === userId ? hit : undefined
+}
+
+/** 是否存在与某条账号 id 绑定的已验证凭据。 */
+export function hasVerifiedCredentialBinding(accountId: string | undefined): boolean {
+  const key = accountId?.trim()
+  if (!key) return false
+  const hit = readStore()[key]
+  return Boolean(hit?.verifiedUserId && hit.password)
+}
+
+/** 保存到账号 id 专属别名；不写邮箱别名，避免绕过 verified-user 绑定。 */
+export function saveVerifiedCredential(
+  accountId: string,
+  verifiedUserId: string,
+  credentials: { email: string; password: string },
+): void {
+  const key = accountId.trim()
+  const userId = verifiedUserId.trim()
+  const email = String(credentials.email ?? '').trim()
+  const password = String(credentials.password ?? '')
+  if (!key || !userId || !email || !password) return
+  const store = readStore()
+  store[key] = { email, password, verifiedUserId: userId, savedAt: new Date().toISOString() }
+  writeStore(store)
 }
 
 /** 任意一条可用凭据；调用方必须先确保它与目标账号匹配。 */

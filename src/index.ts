@@ -50,7 +50,7 @@ import { browserLogin, clearBrowserLoginProfile, findSystemBrowser, openWebWindo
 import { canOpenElectronWindow, clearLoginPartition, clearLoginState, closeLoginWindow, captureFromPartition, getFingerprintReport, getLastLoginResult, getLoginProgress, isLoginWindowOpen, loginWithToken, logout, openExternalLogin, openLoginWindow } from './login.ts'
 import { beginAddAccount, beginRelogin, commitCapturedAuth, endAddAccount, endRelogin } from './account-add.ts'
 // 自动重登（0.6.14）：凭证库 + "哪些号该重登"的判据都在 relogin.ts（纯逻辑，有离线用例）
-import { credentialForDisplay, readCredentialEntries, saveCredential, selectReloginTargets } from './relogin.ts'
+import { credentialForAccount, readCredentialEntries, rememberCredential, selectReloginTargets } from './relogin.ts'
 import {
   validateAuth,
   createSessionCleaner,
@@ -85,7 +85,7 @@ import {
 import { checkForUpdate, RELEASE_REPO } from './update-check.ts'
 import { pluginVersion } from './version.ts'
 import { webLoginDir } from './paths.ts'
-import { clearCredential, saveCredential as saveLoginCredential } from './credentials.ts'
+import { clearCredential } from './credentials.ts'
 import { canAttemptLogin, loginGuardStatus, recordLoginFailure, recordLoginSuccess } from './login-guard.ts'
 import { removeJournalEntry, runStartupSweep, upsertJournalEntry } from './session-journal.ts'
 import {
@@ -583,7 +583,7 @@ export function apply(ctx: any, config: Config = {}): void {
   ): Promise<{ ok: boolean; message: string; display?: string; verified?: boolean; error?: string }> {
     const target = readAccount(targetId)
     if (!target) return { ok: false, message: '账号不存在（可能已被移除）', error: 'missing-account' }
-    const entry = credentialForDisplay(target.user?.display)
+    const entry = credentialForAccount(target.id, target.serverId, target.user?.display, readCredentialEntries(), listAccounts())
     if (!entry) {
       return {
         ok: false,
@@ -636,6 +636,7 @@ export function apply(ctx: any, config: Config = {}): void {
       const targets = selectReloginTargets({
         accounts: listAccounts().map((record) => ({
           id: record.id,
+          ...(record.serverId ? { serverId: record.serverId } : {}),
           ...(record.capturedAt ? { capturedAt: record.capturedAt } : {}),
           lastVerifyError: record.lastVerifyError ?? null,
           ...(record.user ? { user: record.user } : {}),
@@ -1512,7 +1513,8 @@ export function apply(ctx: any, config: Config = {}): void {
             if (req.method === 'POST' && route === '/credentials/clear') {
               const activeId = activeAccountId()
               const active = activeId ? readAccount(activeId) : undefined
-              const saved = credentialForDisplay(active?.user?.display)
+              const saved =
+                active && credentialForAccount(active.id, active.serverId, active.user?.display, readCredentialEntries(), listAccounts())
               const cleared = saved ? clearCredential(saved.email) : false
               sendJson(res, 200, { ok: true, cleared })
               return
@@ -1548,9 +1550,14 @@ export function apply(ctx: any, config: Config = {}): void {
                 provider: PROVIDER,
                 // 面板据此决定「重登」是"一键"还是"要填表"（只报布尔，不吐任何凭据内容）
                 hasSavedCredential: Boolean(
-                  credentialForDisplay(
-                    (activeAccountId() ? readAccount(activeAccountId()!) : undefined)?.user?.display,
-                  ),
+                  (() => {
+                    const id = activeAccountId()
+                    const record = id ? readAccount(id) : undefined
+                    return Boolean(
+                      record &&
+                        credentialForAccount(record.id, record.serverId, record.user?.display, readCredentialEntries(), listAccounts()),
+                    )
+                  })(),
                 ),
                 loginGuard: loginGuardStatus(),
                 registeredProviders,
@@ -1714,7 +1721,7 @@ export function apply(ctx: any, config: Config = {}): void {
               // ── 0.6.14：有邮箱密码凭证就**直接自动重登**，不再要求用户手敲 ──────────
               // 用户原话："我点击重登之后又是让我重新输入账号密码，就不能直接点个重登按钮
               // 就登录上去不就行了？" —— 现在这条路是：无头真实浏览器 + 页面内登录（过数美指纹）。
-              if (credentialForDisplay(target.user?.display)) {
+              if (credentialForAccount(target.id, target.serverId, target.user?.display, readCredentialEntries(), listAccounts())) {
                 const auto = await autoReloginOne(id, logger)
                 sendJson(res, 200, {
                   ok: auto.ok,
@@ -1744,6 +1751,7 @@ export function apply(ctx: any, config: Config = {}): void {
               const targets = selectReloginTargets({
                 accounts: listAccounts().map((record) => ({
                   id: record.id,
+                  ...(record.serverId ? { serverId: record.serverId } : {}),
                   ...(record.capturedAt ? { capturedAt: record.capturedAt } : {}),
                   lastVerifyError: record.lastVerifyError ?? null,
                   ...(record.user ? { user: record.user } : {}),
@@ -1827,7 +1835,16 @@ export function apply(ctx: any, config: Config = {}): void {
                   : undefined
               const active = activeAccountId()
               const activeRecord = active ? readAccount(active) : undefined
-              const saved = freshBody?.useSaved === true ? credentialForDisplay(activeRecord?.user?.display) : undefined
+              const saved =
+                freshBody?.useSaved === true && activeRecord
+                  ? credentialForAccount(
+                      activeRecord.id,
+                      activeRecord.serverId,
+                      activeRecord.user?.display,
+                      readCredentialEntries(),
+                      listAccounts(),
+                    )
+                  : undefined
               const credentials = explicit ?? saved
               const outcome = await browserLogin({
                 ...(credentials ? { credentials } : {}),
@@ -1849,10 +1866,11 @@ export function apply(ctx: any, config: Config = {}): void {
                 // 密码必须绑定到**本次捕获提交的账号**，不能在登录前用当时的 activeAccountId：
                 // 用户登录新账号时，active id 仍可能指向另一个账号，覆盖它会导致重登拿错密码。
                 if (credentials && freshBody?.remember === true) {
-                  const key = commit.recordId ?? credentials.email
                   try {
-                    saveLoginCredential(key, credentials)
-                    logger.info?.(`deepseek-web: 已在本机保存登录凭据（${credentials.email}），下次重登免手输`)
+                    const remembered = rememberCredential(credentials, check ?? {}, commit.recordId)
+                    if (remembered) {
+                      logger.info?.(`deepseek-web: 已在本机保存登录凭据（${credentials.email}），下次重登免手输`)
+                    }
                   } catch (error: any) {
                     logger.warn?.(`deepseek-web: 保存登录凭据失败：${String(error?.message ?? error)}`)
                   }

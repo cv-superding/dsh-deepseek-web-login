@@ -13,7 +13,17 @@ process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-risk-'))
 // 离线用例：绝不允许真去启动系统浏览器（见 check-test-isolation）。
 process.env.DSH_NO_BROWSER_TRANSPORT = '1'
 
-const { classifyHttpFailure, isBannedError, isMutedError, isRiskDeviceError } = await import('../src/webapi.ts')
+const {
+  classifyHttpFailure,
+  createChatSession,
+  createPowHeader,
+  isBannedError,
+  isMutedError,
+  isRiskDeviceError,
+  setFetchImpl,
+  streamWebCompletion,
+  validateAuth,
+} = await import('../src/webapi.ts')
 const { buildFreshHifScript, transportProfileDir } = await import('../src/browser-transport.ts')
 const { RETRY_POLICY } = await import('../src/adapter.ts')
 
@@ -32,7 +42,7 @@ async function test(name, fn) {
 
 // ── ① 错误码分级 ──────────────────────────────────────────────
 
-await test('biz_code=10 判为永久封禁', () => {
+await test('biz_code=10 判为封禁类账号限制', () => {
   assert.equal(isBannedError({ code: 10, msg: 'USER_IS_BANNED' }), true)
 })
 
@@ -68,6 +78,13 @@ await test('普通错误不会被误判成封禁/设备风控', () => {
   }
 })
 
+await test('HTTP 403 的设备风险信号优先归为 DEVICE_RISK，且不重试', () => {
+  const body = JSON.stringify({ code: 0, data: { biz_code: 11, biz_msg: 'RISK_DEVICE_DETECTED' } })
+  assert.equal(classifyHttpFailure(403, body).code, 'DEVICE_RISK')
+  assert.equal(classifyHttpFailure(403, 'device-risk restriction').code, 'DEVICE_RISK')
+  assert.ok(!RETRY_POLICY.retryableCodes.includes('DEVICE_RISK'))
+})
+
 await test('HTTP 403 单独不再映射成 AUTH；HTTP 401 仍是 AUTH', () => {
   assert.equal(classifyHttpFailure(401, 'Unauthorized').code, 'AUTH')
   assert.equal(classifyHttpFailure(403, 'Forbidden').code, 'PROVIDER_ERROR')
@@ -90,11 +107,182 @@ await test('HTTP 403 的禁言业务信封归为不可重试的账号限制并�
   assert.ok(!RETRY_POLICY.retryableCodes.includes('ACCOUNT_RESTRICTED'))
 })
 
-await test('HTTP 403 的封禁响应归为不可重试限制，并记录本地观察期限', () => {
+await test('HTTP 403 的封禁类响应归为不可重试限制，并记录本地观察期限', () => {
   const body = JSON.stringify({ code: 0, data: { biz_code: 10, biz_msg: 'USER_IS_BANNED' } })
   const failure = classifyHttpFailure(403, body)
   assert.equal(failure.code, 'ACCOUNT_RESTRICTED')
   assert.ok(failure.mutedUntilMs > Date.now(), '无服务端解除时间时也要保留本地限制状态')
+})
+
+const TEST_AUTH = {
+  token: 't-risk-control',
+  cookie: '',
+  hifDliq: '',
+  hifLeim: '',
+  wasmUrl: '',
+  userAgent: 'risk-test-agent',
+  capturedAt: '2026-12-21T00:00:00.000Z',
+}
+
+async function expectThrown(run) {
+  try {
+    await run()
+  } catch (error) {
+    return error
+  }
+  assert.fail('expected an error')
+}
+
+function assertErrorRedacted(error, secret) {
+  assert.ok(!String(error?.message ?? error).includes(secret), 'AdapterLlmError message leaked response content')
+  assert.ok(!String(error?.cause?.message ?? error?.cause ?? '').includes(secret), 'AdapterLlmError cause leaked response content')
+  assert.ok(!String(error?.failure?.message ?? '').includes(secret), 'structured failure leaked response content')
+}
+
+await test('HTTP 403 风控会在 completion 运行时停止，且不 failover 或删除 session', async () => {
+  const secret = 'RISK_BODY_SECRET_403'
+  let fetchCalls = 0
+  let sessionCreates = 0
+  let failoverCalls = 0
+  const deleted = []
+  setFetchImpl(async () => {
+    fetchCalls += 1
+    return new Response(JSON.stringify({ code: 0, data: { biz_code: 11, biz_msg: `RISK_DEVICE_DETECTED ${secret}` } }), {
+      status: 403,
+      headers: { 'retry-after': '1' },
+    })
+  })
+  try {
+    const error = await expectThrown(async () => {
+      for await (const _event of streamWebCompletion(
+        TEST_AUTH,
+        {
+          prompt: 'hello',
+          promptParts: { head: '', entries: ['user: hello'] },
+          thinkingEnabled: false,
+          modelType: 'default',
+          dshSessionId: 'risk-http-runtime',
+          sessionReuseTurns: 2,
+          canFailover: () => { failoverCalls += 1; return true },
+          onDeleteSession: (id) => deleted.push(id),
+        },
+        {
+          createSession: async () => { sessionCreates += 1; return 'risk-session-403' },
+          powHeader: async () => 'test-pow',
+        },
+      )) { /* no response events expected */ }
+    })
+    assert.equal(error.code, 'DEVICE_RISK')
+    assert.equal(fetchCalls, 1, 'device risk must stop rather than retry')
+    assert.equal(sessionCreates, 1, 'device risk must not rotate to another session')
+    assert.equal(failoverCalls, 0, 'device risk must not ask the host to switch accounts')
+    assert.deepEqual(deleted, [], 'device risk must keep the current session rather than retire/delete it')
+    assertErrorRedacted(error, secret)
+  } finally {
+    setFetchImpl()
+  }
+})
+
+await test('PoW and account-validation HTTP errors do not surface response bodies', async () => {
+  const secret = 'RISK_BODY_SECRET_ACCOUNT'
+  setFetchImpl(async () => new Response(`RISK_DEVICE_DETECTED ${secret}`, { status: 403 }))
+  try {
+    const powError = await expectThrown(() => createPowHeader(TEST_AUTH, '/api/v0/chat/completion'))
+    assert.equal(powError.code, 'DEVICE_RISK')
+    assertErrorRedacted(powError, secret)
+
+    const validation = await validateAuth(TEST_AUTH)
+    assert.equal(validation.ok, false)
+    assert.equal(validation.errorCode, 'DEVICE_RISK')
+    assert.ok(!validation.error.includes(secret), 'account validation leaked response content')
+  } finally {
+    setFetchImpl()
+  }
+})
+
+await test('users/current 200 业务错误也会剔除原始 body', async () => {
+  const secret = 'AUTHORIZATION=SECRET_ACCOUNT_BODY'
+  setFetchImpl(async () => new Response(JSON.stringify({ code: 0, data: { biz_code: 40003, biz_msg: secret } }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  }))
+  try {
+    const validation = await validateAuth(TEST_AUTH)
+    assert.equal(validation.ok, false)
+    assert.ok(!validation.error.includes(secret), 'account validation leaked business response body')
+  } finally {
+    setFetchImpl()
+  }
+})
+
+await test('session-create HTTP errors only report status and safe classification', async () => {
+  const secret = 'SESSION_CREATE_SECRET_BODY'
+  setFetchImpl(async () => new Response(`Authorization Failed ${secret}`, { status: 403 }))
+  try {
+    const error = await expectThrown(() => createChatSession(TEST_AUTH))
+    assert.equal(error.code, 'AUTH')
+    assertErrorRedacted(error, secret)
+  } finally {
+    setFetchImpl()
+  }
+})
+
+await test('session-create business errors use safe allowlisted wording', async () => {
+  const secret = 'SESSION_CREATE_BUSINESS_SECRET'
+  setFetchImpl(async () => new Response(JSON.stringify({ code: 0, data: { biz_code: 40303, biz_msg: secret } }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  }))
+  try {
+    const error = await expectThrown(() => createChatSession(TEST_AUTH))
+    assertErrorRedacted(error, secret)
+    assert.match(error.message, /服务方提供的验证指引/)
+  } finally {
+    setFetchImpl()
+  }
+})
+
+await test('40303 验证提示不建议换账号或等待后重试，业务响应原文不外泄', async () => {
+  const secret = 'authorization=SECRET_CHALLENGE_BODY'
+  setFetchImpl(async () => new Response(JSON.stringify({
+    code: 0,
+    data: { biz_code: 40303, biz_msg: `CHALLENGE_REQUIRED ${secret}` },
+  }), { status: 200, headers: { 'content-type': 'application/json' } }))
+  try {
+    const error = await expectThrown(async () => {
+      for await (const _event of streamWebCompletion(
+        TEST_AUTH,
+        {
+          prompt: 'hello',
+          promptParts: { head: '', entries: ['user: hello'] },
+          thinkingEnabled: false,
+          modelType: 'default',
+          dshSessionId: 'challenge-guidance-runtime',
+          sessionReuseTurns: 2,
+        },
+        {
+          createSession: async () => 'challenge-session',
+          powHeader: async () => 'test-pow',
+        },
+      )) { /* no response events expected */ }
+    })
+    assertErrorRedacted(error, secret)
+    assert.match(error.message, /验证指引/)
+    assert.match(error.message, /验证被拒绝，请停止请求/)
+    assert.doesNotMatch(error.message, /换一个号|换账号|10~30 分钟|稍后.*重试|重新尝试/)
+  } finally {
+    setFetchImpl()
+  }
+})
+
+await test('上传与 session-create 的错误文案不直接内嵌响应 body', () => {
+  const source = readFileSync(new URL('../src/webapi.ts', import.meta.url), 'utf8')
+  assert.ok(!source.includes('text.slice('), 'HTTP body preview must not be embedded in AdapterLlmError')
+  assert.ok(!source.includes('cause: new Error(text)'), 'raw HTTP body must not be attached as an error cause')
+  assert.ok(!source.includes('DeepSeek 图片上传被拒（code ${biz.code}）：${biz.msg}'))
+  assert.ok(!source.includes('DeepSeek 网页端错误（code ${code}）：${msg}'))
+  assert.ok(source.includes("httpFailureMessage('DeepSeek 图片上传', resp.status, failure.code)"))
+  assert.ok(!source.includes('return fail(bizError.msg)'))
 })
 
 // ── ② profile 按账号分 ────────────────────────────────────────
