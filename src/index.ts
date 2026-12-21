@@ -488,7 +488,7 @@ export function apply(ctx: any, config: Config = {}): void {
       // 把"为什么没换"写清楚 —— 用户报的正是"这个报错不会自动切换账号"，
       // 而原因有三种（关着 / 正在切 / 没有别的可用号），日志里必须能分开，别让人再猜一次。
       logger.info?.(
-        `deepseek-web: 本次 ${kind ?? '未知'} 失败无法换号（自动换号=${
+        `deepseek-web: 本次 ${_kind ?? '未知'} 失败无法换号（自动换号=${
           Number.isFinite(minutes) && minutes > 0 ? `${minutes} 分钟` : '关闭'
         }${autoSwitching ? '，正在切换中' : ''}）—— 不重试，交给用户处理`,
       )
