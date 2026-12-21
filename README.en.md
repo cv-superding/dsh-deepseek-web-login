@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-263146?style=flat-square&labelColor=0b1220)](LICENSE)
 [![DSH Plugin](https://img.shields.io/badge/DSH-plugin-4f46e5?style=flat-square&labelColor=0b1220)](https://github.com/deepseek-ai/deepseek-harness)
 [![Provider](https://img.shields.io/badge/provider-deepseek--web-06b6d4?style=flat-square&labelColor=0b1220)](#models)
-[![Tests](https://img.shields.io/badge/tests-111%20assertions-10b981?style=flat-square&labelColor=0b1220)](#testing)
+[![Tests](https://img.shields.io/badge/tests-80%20test%20files-10b981?style=flat-square&labelColor=0b1220)](#testing)
 [![CI](https://github.com/cv-superding/dsh-deepseek-web-login/actions/workflows/ci.yml/badge.svg)](https://github.com/cv-superding/dsh-deepseek-web-login/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/cv-superding/dsh-deepseek-web-login?style=flat-square&labelColor=0b1220&color=f59e0b)](https://github.com/cv-superding/dsh-deepseek-web-login/releases)
 [![Status](https://img.shields.io/badge/status-unofficial%20%C2%B7%20use%20at%20your%20own%20risk-ef4444?style=flat-square&labelColor=0b1220)](#disclaimer)
@@ -31,28 +31,11 @@ free web quota.
 
 <img src="docs/assets/architecture.svg" alt="Architecture and data flow" width="1000">
 
-### Diagnostics: transport layer (`net.fetch` / TLS fingerprint)
+### Diagnostics
 
-Web requests currently go out through Node's `fetch` (undici), whose TLS/HTTP2 fingerprint differs
-**structurally** from a real browser (measured: JA4 `h1` vs `h2`, no GREASE at all, 3x more ciphers).
-To check whether switching to Chromium's network stack is viable, run the probe — **zero quota by
-default** (no generation, no messages):
-
-```bash
-# The host process HTTP endpoint is only reachable from DSH's own same-origin page,
-# so this path goes through a file instead:
-echo '{"mode":"probe"}' > "$HOME/.dsh/web-login/probe-request.json"
-# Restart DSH; the log will contain  deepseek-web: [net-fetch 探测] {...}
-```
-
-| Step | Fields | Pass condition |
-|---|---|---|
-| ① fingerprint | `ja4` / `http_version` / `http2_hash` | becomes `t13d…h2…` with GREASE = matches Chrome |
-| ② streaming | `hasBody` / `chunks` / `abortedEarly` | all true, otherwise SSE is impossible |
-| ③ auth | `status` / `body` | 200 with the account readable = headers/cookies pass through |
-
-Use `"mode":"stream"` instead to also verify DeepSeek's SSE end-to-end (**consumes a little quota**).
-The file is renamed to `probe-request.json.done-<timestamp>` once consumed, so it runs only once.
+The settings panel includes transport and login checks to help identify local network or credential problems.
+A connectivity check is not a safety guarantee; generation probes may consume quota. Do not use transport
+settings or diagnostics to imitate a browser or work around service restrictions.
 
 ## How it works (and why it is not a "reverse proxy")
 
@@ -62,16 +45,14 @@ The accurate label is an **unofficial client for the web app's private API**.
 
 | Stage | What happens | How |
 | --- | --- | --- |
-| **① Login capture** (once) | Opens a browser window on an **isolated profile** for you to sign in, then reads one copy of the headers the page itself sends: `Authorization: Bearer`, domain cookies, the anti-bot headers `x-hif-dliq` / `x-hif-leim`, and a set of `x-client-*` | Electron `webRequest.onBeforeSendHeaders` |
-| **② Request building** (every call) | Assembles `POST /api/v0/chat/completion` itself; solves the PoW itself: asks `create_pow_challenge`, computes the answer with the SHA3 WASM, sends it as `x-ds-pow-response` | the plugin's own HTTP client |
-| **③ Sending** | Leaves through the **Chromium network stack** by default (Electron `net.fetch`), so TLS / HTTP2 fingerprints match a real browser; can be switched back to Node | see "Transport" below |
+| **① Login capture** (once) | Signs in through an **isolated browser profile** and reads the authorization information and cookies required by the web provider; credentials are stored locally | CDP or Electron login-window API, depending on the DSH host |
+| **② Request building** (every call) | Builds requests for the private web protocol and handles PoW / SSE | the plugin's request code |
+| **③ Sending** | Uses the system browser's network capability by default; Node fetch is also available. Transport choice does not mean safer access or immunity from restrictions | see "Transport" below |
 | **④ Parsing and bridging** | Decodes the `response/fragments` SSE frames itself and splits thinking from answer text; tool calls use a **prompt-based protocol** (the web app has no native function calling) | in-house parser |
 
-**Only step ① touches anything like "interception"** — and it is a read plus cleaning up our own fingerprints:
-the same callback strips the Electron branding (UA and UA-CH) from the headers, because otherwise the page
-flags the environment as suspicious. It never rewrites the page's own requests and never forwards anything,
-and it only applies during that one login. **Once you are signed in, the window can be closed and the plugin
-keeps working.**
+**Step ① reads the authorization information needed by the provider from its isolated login window.** It does
+not modify traffic from your everyday browser or act as a forwarding proxy. After capture, the window can close;
+the plugin still calls the web app's private endpoints directly, with the account and terms risks described above.
 
 ### Why it is not a "reverse proxy"
 
@@ -96,8 +77,8 @@ unattended background operation.
 
 The settings panel is split into **7 tabs** (one page at a time): **Account** (login status /
 current account / **account library** / manual token) · **Models** (available models /
-connectivity test) · **Anti-throttle** (request pacing / session cleanup with three ranges / **call ledger**) ·
-**Transport** (fingerprint + one-click test) · **Context** (full resend / chained incremental) ·
+connectivity test) · **Request control** (request pacing / session cleanup with three ranges / **call ledger**) ·
+**Transport** (connectivity diagnostics) · **Context** (full resend / chained incremental) ·
 **About** (version & updates / data locations / risks).
 The action-feedback strip sits above the tab bar, so it stays visible from any tab.
 
@@ -113,8 +94,8 @@ DSH's usage-stats page on the free web channel — 10.4M tokens / 164 calls in a
 
 | | |
 |---|---|
-| 🔐 **Web login, no API key** | Log in normally inside an Electron window on its own persistent partition; the plugin captures the real `Authorization`, cookies, `x-hif-*` fingerprint headers and client version headers on the side (it never touches your password) |
-| 🧩 **PoW solving** | `create_pow_challenge` + DeepSeek's own `sha3_wasm_bg.*.wasm` `wasm_solve`, with automatic WASM URL discovery (the hash changes between deployments) |
+| 🔐 **Unofficial web-session provider** | Captures the web login state in an isolated local browser profile and stores credentials on this machine; this is not an official API connection |
+| 🧩 **Web protocol compatibility** | Implements the web endpoint's current request and response flow; upstream changes may break it without notice |
 | 🌊 **Streaming** | Handles both the `response/fragments` format (THINK/RESPONSE) and the direct `thinking_content`/`content` paths, including `{o:"APPEND"}` and bare `{v}` continuations; logical-stream dedup so snapshots never double-emit |
 | 🛠 **Tool calling** | The web endpoint has no native function calling → a prompting JSON protocol plus a streaming filter (cross-chunk markers, fenced blocks, multiple calls, false-positive fallback) that synthesizes `tool-call` blocks and `finish: tool-calls`; tool definitions are emitted under a 56k-character budget, and when that is exceeded the **names of the omitted tools are listed** with an instruction not to guess their parameters |
 | 🛡 **Drift covered twice** | The instructions explicitly forbid XML/DSML markup (the model then refuses that format by itself), and the parser accepts both the JSON and XML/DSML families (`\|DSML\|` prefix, hyphenated `dsml-` tags, bare `<invoke>`, CDATA) |
@@ -130,7 +111,7 @@ DSH's usage-stats page on the free web channel — 10.4M tokens / 164 calls in a
 
 ```bash
 # A: from the release tarball (recommended, no build step)
-dsh plugin --profile desktop add ./dsh-deepseek-web-login-0.1.3.tgz
+dsh plugin --profile desktop add ./dsh-deepseek-web-login-2.4.1.tgz
 
 # B: git install (requires github.com reachability)
 dsh plugin --profile desktop add github:cv-superding/dsh-deepseek-web-login
@@ -143,26 +124,23 @@ dsh plugin --profile desktop add dsh-deepseek-web-login
 > ⚠️ **If "Update" in the DSH plugin market fails** (reporting `update failed and restoration of the
 > previous build could not be verified`, with a parenthetical about "the exact GitHub commit before
 > the update"), that parenthetical only explains **why automatic rollback was unavailable** — it is not
-> the cause. This plugin shipped only a **git install source**, so updating clones GitHub, and a failed
-> update cannot be rolled back. Workarounds (any of these, no need to wait for the market):
+> the cause. If the current installation source is Git, the market fetches updates from GitHub, and
+> the host may be unable to restore the previous commit after a failure. You can pin or reinstall using:
 
 ```bash
-# 1) Install an exact tag (steadier than HEAD — never tripped by an intermediate commit)
-dsh plugin --profile desktop add github:cv-superding/dsh-deepseek-web-login#v0.2.0
+# 1) Pin to the current version (example; replace with the latest tag when upgrading)
+dsh plugin --profile desktop add github:cv-superding/dsh-deepseek-web-login#v2.4.1
 
-# 2) Use the release tarball (no git at all; download the matching tgz from the Releases page)
-dsh plugin --profile desktop add ./dsh-deepseek-web-login-0.2.0.tgz
+# 2) Use the release tarball (no git; download the matching version from Releases)
+dsh plugin --profile desktop add ./dsh-deepseek-web-login-2.4.1.tgz
 
 # 3) Install from npm (no git, no build step; check `npm view dsh-deepseek-web-login version` first)
 dsh plugin --profile desktop add dsh-deepseek-web-login
 ```
 
-> The catalog entry is currently `npm: null` (**not published to npm**), which is why installs go
-> through git. The package itself is ready (`private` removed, `repository` added — the latter is a
-> hard requirement for the catalog to recognise an npm package). Once published, the catalog
-> re-probes daily (an "unpublished" verdict expires after a day) and switches to the npm path
-> (version compare + tarball, no local git). If it still shows the git command, give it a day —
-> or use option 3 above.
+> Check whether npm installation is available with `npm view dsh-deepseek-web-login version`; if no
+> version is returned, use option A or B. Plugin-market metadata may be cached, so the Releases page
+> is the direct source for the tarball.
 
 ### 2. Log in once
 `--profile desktop` is the profile used by DSH Desktop (the Electron app); use `--profile web` for a web profile.
@@ -172,13 +150,14 @@ Then: **Settings → DeepSeek 网页登录 → 浏览器窗口登录**, log in n
 (phone / email / verification code all work). The window closes itself once the credentials are captured.
 Finally pick provider **`DeepSeek 网页版（免费）`** → `DeepSeek 网页 · 快速模式` in the model picker.
 
-> ⚠️ **One chat window per account**: running several windows against the same account triggers a temporary web-side ban (1 day). Use one account per window, or move the extra windows to another provider — see [Known limitations](#known-limitations).
+> ⚠️ **Do not run concurrent chat windows on one web account.** Users have reported temporary restrictions after concurrent use. For additional windows, use another DSH-supported provider; do not switch accounts to bypass a restriction. See [Known limitations](#known-limitations).
 
-Credentials live only on your machine (`~/.dsh/web-login/deepseek-auth.json`), never in this repository. The panel's **current account → log out** removes them (and the partition storage) in one click.
+Web-session tokens and cookies live only in the local account store (`~/.dsh/web-login/accounts/acc_*.json`, indexed by `accounts.json`), never in this repository. The old single-account `deepseek-auth.json` is migration-only, not the current primary store. **Current account → log out** removes that account's credentials and browser partition storage.
 
-In manual-token mode the panel shows "cookie / fingerprint headers not captured" — that is expected for this
-path (it only has the Bearer token), and it is verified working end to end: validation, PoW solving and a real
-completion all succeed. Switch to browser login if you ever hit frequent `AUTH` / `40003` errors.
+The optional **Remember password** checkbox stores the email and password separately, in **plaintext** at `~/.dsh/web-login/credentials.json` (0600 on POSIX). These passwords are excluded from account backups. There is currently no clear-password button in the panel; to erase them, quit DSH and delete that one local file.
+
+Manual-token mode stores the token you provide and may lack optional web-session metadata. Browser login can
+capture additional session information, but neither path guarantees that the service will accept requests.
 > 💡 **The browser-login button clears the previous login state first** — it drives a dedicated
 > profile (`~/.dsh/web-login/browser-profile`, which never reads or writes your everyday Edge cookies
 > or history), so the window always opens on a clean sign-in page. If you would rather reuse a session
@@ -211,7 +190,7 @@ Context (verified field by field on 2026-09-11 via `GET /api/v0/client/settings?
 
 | Field | Default | Meaning |
 |---|---|---|
-| `maxPromptChars` | `400000` | Prompt character budget (excess is middle-truncated, keeping the system prompt, the tool protocol and the most recent turns). ⚠️ **Raising it clearly increases the risk of being rate-limited**; range `[120000, 1500000]`, and the default is deliberately **not** at the ceiling |
+| `maxPromptChars` | `400000` | Prompt character budget (excess is middle-truncated, keeping the system prompt, tool protocol and most recent turns). Larger values increase request size; range `[120000, 1500000]`, with the default leaving resource headroom |
 | `maxRefImages` | `24` | How many images one request may carry (`ref_file_ids` length). The web endpoint caps that batch (measured: 40 pass, 52 rejected); going over rejects the **whole turn**, and then **every later turn in that conversation fails** because the images stay in the history. So only the most recent N are sent; skipped ones are marked `[earlier image omitted]` in the prompt. `0` = unlimited (**not recommended**). ⚠️ That "N images" is really **N image-content entries**: every `read_image` by the model, and every re-render / crop that changes the bytes, adds one — so it is usually far more than the number of images you pasted yourself. Since 0.1.79 the notice says "N image-content entries". Since 0.1.81 it is shown on a **ladder** instead: always the first time, then only once the number of skipped entries has doubled (and grown by at least 10) — 0.1.79's "only once per identical trim size" was not enough, because that signature contained the growing total. So it is O(log n) notices per conversation rather than one per turn |
 | `idleTimeoutMs` | `120000` | SSE idle timeout |
 | `deleteWebSessions` | `true` | Delete the temporary web chat session after each call |
@@ -223,41 +202,24 @@ Context (verified field by field on 2026-09-11 via `GET /api/v0/client/settings?
 | `sessionCleanup` | **`deferred`** | Temp-session cleanup: `immediate` (delete 1.5s after each call) / `deferred` (batched, default) / `keep` (never delete) |
 | `sessionCleanupDelayMs` | `90000` | deferred: max wait before flushing the queue (scalar fallback when no range is set) |
 | `sessionCleanupBatchSize` | `8` | deferred: flush as soon as this many sessions are queued (scalar fallback) |
-| `cleanupBatch` | `6~10` (random) | deferred: **range** for the queue threshold. How many this cycle = re-rolled at each flush |
-| `cleanupDelayMs` | `60000~120000` (random) | deferred: **range** for the max wait (ms). Re-rolled at each flush |
-| `cleanupGapMs` | `800~2500` (random) | deferred: **range** for the gap between two adjacent delete requests (ms). Re-rolled per delete |
-| `transport` | **`chromium`** | Transport: `chromium` = Electron `net.fetch` (browser-identical fingerprint) / `node` = Node fetch |
+| `cleanupBatch` | `6~10` | deferred: allowed batch-size range for queued cleanup |
+| `cleanupDelayMs` | `60000~120000` | deferred: maximum wait range before queued cleanup |
+| `cleanupGapMs` | `800~2500` | allowed spacing range for individual cleanup requests |
+| `transport` | **`chromium`** | Transport: `chromium` = system browser network via CDP / `node` = Node fetch; neither is a safety guarantee |
 | `contextMode` | **`full`** | Context feeding: `full` = resend the whole prompt every turn / `chained` = send only the delta and hang it off the previous answer (see below) |
 | `probeIntervalMs` | `1800000` | Read-only login-state probe interval (ms); `0` disables. Uses `users/current`, zero quota |
 
-> ⚠️ **`maxPromptChars` is a throttling valve, not a "bigger is better" knob.**
-> The web API is **stateless**: every turn resends the **entire transcript**, so this ceiling directly sets the
-> size of each request. Measured within a single conversation, one request grew from 9.7k to **293k tokens**;
-> leaving the default at 1.5 M characters (≈1 M tokens of Chinese) means the default itself permits
-> "fill the whole 1 M context in one shot". Four of our own accounts were rate-limited within two days,
-> with request size the prime suspect. **So from 0.1.76 the default is 400 000** (≈270k tokens — plenty for
-> long tasks). You can still raise it (the ceiling stays at 1.5 M), but read that as **trading account
-> stability for longer memory**: if you genuinely need long context, switch "Context feeding" to `chained`
-> (send only the delta and let the server keep the history) instead of raising this ceiling — the ceiling
-> costs you on *every single turn*.
+`maxPromptChars` caps the amount of transcript text this plugin sends in one request. A larger value can
+increase request size and token use. This local cap does not define or override the provider's limits, and
+changing it does not guarantee that requests will be accepted.
 
 ### Context feeding: full resend vs chained incremental
 
-Every completion request carries the **entire transcript** (system prompt + tool catalogue + full history) as
-`prompt`. Why resend it all? Because the plugin has always sent `parent_message_id: null` — meaning every message
-is a **root** of the web conversation with no parent chain, so the server walks the message tree up to nothing.
-That behaviour was measured on 2026-09-12 (send "remember the code ZC-7391-KX" in one session, then ask for the
-code → "don't know").
-
-A browser does it differently: `nextParentMessageId = history?.parentMessageId ?? finalAssistantMessageId` and
-`isFirstMessage = parent_message_id === null` — **only the first message of a session has a null parent**;
-after that each turn sends the previous message id as its parent and the server keeps the history.
-
-The **Context** tab in the settings panel can switch to **chained feeding**: later turns send only the delta and
-set `parent_message_id` to the previous answer's `message_id` (read from the first SSE frame,
-`event: ready` → `response_message_id`). Requests get much smaller and look like a real continuous chat. The cost:
-the tool protocol only exists in the first message of the chain, so if the server ever drops that early context the
-model may stop emitting tool calls in the agreed format.
+The default **full** mode sends the transcript to the web endpoint with `parent_message_id: null`. The **Context**
+tab can enable **chained** mode: later requests send only the new portion and use the previous answer's message id
+as the parent. This relies on the service retaining the prior chain; if the chain is missing, stale, or larger than
+the configured budget, the plugin falls back to a full request. Chained mode is a protocol and bandwidth option,
+not a way to avoid moderation or service limits.
 
 So `full` stays the default (identical to 0.1.61 and earlier), while `chained` follows a "save when safe, fall back
 on any doubt" policy — any of these restarts the chain (full prompt + `parent=null`; it only costs a few tokens):
@@ -273,71 +235,28 @@ on any doubt" policy — any of these restarts the chain (full prompt + `parent=
 The decision logic is a pure function (`src/context-feed.ts`), covered by `tests/check-context-feed.mjs`
 (the rules) and `tests/check-context-chain.mjs` (wiring and lifecycle, fake transport + fake SSE).
 
-### Why throttling is on by default, and which values to use
+### Request controls
 
-The web client allows only one generation per account at a time; concurrent generations are rejected, and the
-real cost is worse — two windows generating at once triggered a **1-day account-level restriction** in under
-6 minutes (the login stays valid, but every request from that account is refused).
+The plugin serializes provider calls by default and applies a minimum interval to reduce accidental overlap
+inside DSH. These controls are not an account-safety feature and do not override provider policy. Do not
+increase concurrency or rotate accounts in response to a restriction; stop requests and follow the service's
+instructions.
 
-DSH itself does call the same account concurrently. Reconstructing the start/end of 272 calls from the plugin
-log showed **16 real overlaps**: one side is the main answer, the other is only 8–17 characters taking 1–3
-seconds — that is DSH's **session-title generation** (`options.purpose === 'session-title'`). In other words,
-while you are still waiting for the answer, another request has already gone out to the same account.
-
-So the plugin now serialises calls (including title/compaction) and enforces a minimum gap between them.
-
-| Situation | `minRequestIntervalMs` | `allowConcurrent` |
-|---|---|---|
-| **Recommended (default)** | `3000` | `false` |
-| Speed over safety, short tasks only | `1500` | `false` |
-| Already throttled once / dense multi-step automation | `8000` | `false` |
-| No throttling at all (**not recommended**) | `0` | `false` |
-| Experimental: restore native concurrency | any | `true` ⚠️ |
-
-> The gap is measured from when the previous call **finished**, so a long answer is never followed by an
-> extra pointless wait — it only affects genuinely dense back-to-back calls.
->
-> **Two ways to change it**: ① the "Request throttling" card at the bottom of the settings page
-> (switch + slider + three presets) — takes effect immediately and is persisted;
-> ② the plugin entry config — needs a DSH restart.
-> Precedence: **settings page > entry config > built-in default** (the settings page is an explicit
-> user action, so a stale config value never overrides it). Stored at
-> `${DSH_HOME:-~/.dsh}/web-login/gate.json`.
+The settings panel exposes the call interval and concurrency switch. Changes are stored locally at
+`${DSH_HOME:-~/.dsh}/web-login/gate.json`; settings-panel values take precedence over plugin entry config.
 
 ### Transport layer: Chromium network stack by default
 
-Measured on the same machine, same day:
+By default, requests use Electron's Chromium-backed network transport; the settings page can switch to
+Node fetch. This is a transport compatibility option, not a promise of matching a consumer browser or
+avoiding service restrictions. It adds no transport dependency.
 
-| | JA4 | cipher list hash | ALPN |
-|---|---|---|---|
-| Node fetch (undici) | `t13d5212h1_…` | — | **h1** |
-| Chrome (local, 152) | `t13d1517h2_8daaf6152771_cb7bf5808d99` | `8daaf6152771` | h2 |
-| **default: net.fetch (Electron 43)** | `t13d1516h2_8daaf6152771_806a8c22fdea` | **`8daaf6152771`** | h2 |
+### Session cleanup and diagnostics
 
-Node's fingerprint gives you away at the TLS layer (no HTTP/2, 3x more ciphers, no GREASE) and
-none of that is fixable by tuning. Going through Electron's `net.fetch` uses Chromium's built-in
-network stack — the cipher list hash matches Chrome byte for byte — with **zero new dependencies**
-(no uTLS, no curl-impersonate). The only residual gap is 16 vs 17 extensions (bundled Chromium 150
-vs local Chrome 152, a normal version difference).
-
-### Session cleanup: three ranges instead of hard-coded values
-
-One model call issues 4 requests (create session → PoW → completion → delete session), and
-"create one temp session, delete it right away, every single turn" is one of the strongest script
-signals. So the delete side is batched: flush once the queue reaches **6–10** sessions, or after at
-most **60–120 s**, whichever comes first — with **one batched delete request** whenever the server
-accepts it.
-
-The three numbers used to be dead constants, and a constant has a variance of ~0 — itself the
-clearest statistical tell (no human is that precise). Each is now a **range** and the actual value is
-drawn randomly: the threshold and the max wait are re-rolled **every flush**, and the gap between two
-adjacent delete requests is re-rolled **per delete**. That last one exists so that when the server
-rejects batched delete (the code then falls back to deleting one by one, permanently) you do not fire
-dozens of delete requests back to back. Set the upper bound to 0 to disable the gap. Both batched and
-one-by-one deletion are **serialised** — a flush that is still running makes the next one queue up
-instead of interleaving.
-
-Switchable in Settings, with a **zero-quota one-click test** (echoes fingerprint / streaming / auth).
+The plugin tracks temporary web sessions and queues their cleanup, with bounded batch and wait settings
+in the panel. This is resource management only; it is not a way to imitate a person or bypass service
+controls. The transport diagnostics can help distinguish network setup from login failures; generation
+probes may consume quota, so check the panel's prompt before running them.
 
 ⚠️ The Chromium stack **follows the system proxy** (Node ignores it entirely). If your proxy still
 points at `127.0.0.1:7897` while the VPN is off, requests will fail — switch back to `node`.
@@ -353,7 +272,7 @@ it immediately with no password at all.
 **An account already known to be dead will not have requests sent for it.** A failing probe writes
 the reason onto the account record, and since 0.1.80 the adapter **reads that record before sending
 anything**: if the failure is an **authorization** one (`Authorization Failed` / `invalid token` /
-`HTTP 401·403`), it returns "this account's login state is invalid (…), the request was not sent"
+`HTTP 401` or an `HTTP 403` with explicit authorization-failure text), it returns "this account's login state is invalid (…), the request was not sent"
 instead of burning a whole round. Before this, the probe's verdict was used **for display only**
 (red flag + log) — a token declared dead at 22:42 was still used at 22:50 to retry the upload of
 14 images one by one.
@@ -376,7 +295,7 @@ only an **upper bound on the browser side**. Older records and manually pasted t
 info and the panel says "not recorded (will be filled in on your next login)".
 
 - **Account library** (`~/.dsh/web-login/accounts/`): keep several DeepSeek web accounts, switch with
-  one click, add a **note** (the per-account label), remove, export/import backups (both open a **native OS dialog** so you pick the location and file yourself). Switching takes effect on the **next** request.
+  one click, add a **note** (the per-account label), remove, export/import backups (export writes locally and shows its path; import opens a **native OS dialog**). Switching takes effect on the **next** request.
 - **Groups**: create / rename / delete groups, assign an account with the per-row dropdown, sections
   collapse (state is local only), and the group holding the **current account is pinned to the top** so the
   account you are using never sinks. Inside a group the order is still newest-captured-first.
@@ -388,23 +307,21 @@ info and the panel says "not recorded (will be filled in on your next login)".
   "refresh" button, which re-reads `/status`.
   **Switching accounts does not lose your conversation** — the transcript lives locally in DSH and
   every request re-sends the whole history; the account is just a pass and a quota owner.
-- **Call ledger**: per-day JSONL (metadata only, no conversation content or credentials) showing the
-  **gap distribution between chat calls** (p50/p90/min — the minimum is what reveals bursts) and the
-  **failure breakdown** (throttled / account muted / auth / network).
+- **Call ledger**: per-day JSONL (metadata only, no conversation content or credentials) showing
+  local spacing between chat calls (p50/p90/min) for troubleshooting accidental overlap, plus the
+  **failure breakdown** (throttled / account muted / auth / network). These timings do not reveal the
+  provider's enforcement criteria or define a safe interval.
 - **Login probe**: a read-only `users/current` check 20s after startup and every 30 minutes
   (`probeIntervalMs`, zero quota, can be disabled) so an expired login is discovered *before* a long
   task fails midway.
-- **Mute countdown**: when the account is temporarily limited, the panel shows the remaining time.
-  This state can only be learned from a **rejected generation** — read-only endpoints still return
-  200 while muted, so the probe cannot detect it.
+- **Mute countdown**: when an account is temporarily limited, the panel can show the remaining time.
+  The state can come from a rejected generation or from `chat.is_muted / mute_until` in
+  `users/current`. If that response omits `chat`, the probe does not guess or overwrite the stored state.
 
-> ⚠️ **There is deliberately no auto-rotation between accounts.** Switching is manual only.
-> A real person does not swap accounts and keep sending within minutes — that is a very strong
-> machine-behaviour signal, and it directly conflicts with the transport-fingerprint / randomized
-> pacing / session-cleanup work this plugin does to look less like a script. Providers also link
-> accounts (same device, same IP, same fingerprint, similar behaviour), and a "same person, many
-> accounts" verdict is usually treated more harshly than single-account overuse.
-> Exported backups contain fully usable credentials — never share them or commit them.
+> ⚠️ **Automatic account switching exists but is disabled by default.** Do not enable it to bypass
+> throttling, a temporary restriction, or a ban. Switching accounts does not clear a service-side restriction,
+> and the provider may associate accounts. When a restriction occurs, stop requests and follow the provider's
+> guidance. Account backups contain complete login credentials; never share them or commit them.
 
 **"Sign in a new account" vs "Sign out" — the difference matters:**
 
@@ -417,17 +334,14 @@ info and the panel says "not recorded (will be filled in on your next login)".
 The **Account** tab is also split into two sub-pages (**Login status** / **Account library**) so you
 never have to scroll through both halves at once.
 
-**How export/import pick files.** *Export backup…* opens the native **Save As** dialog, so the
-location and file name are yours to choose; *Import backup…* opens the native **Open** dialog, so
-there is no path to type (and none to look up first). Both fall back gracefully when the environment
-cannot show a native dialog: export then writes into the plugin directory and echoes the **full
-path**, and import reads the file in the UI instead — the feature never silently stops working.
-Import prefers passing only the **file path** to the host (which reads the file itself), so
-credential plaintext normally does not travel over HTTP.
+**Export and import use different file flows.** Export writes a complete credential backup on the host at
+`~/.dsh/web-login/exports/` and returns only the path and account count to the panel; it does not offer a
+Save As dialog. Import opens the native **Open** dialog and passes the selected file path to the host for
+reading. Backup files contain login-capable credentials—store them securely and do not share them.
 
 ## Known limitations
 
-- **One chat window per account**: the web client limits generation per account. Running two or more windows against the same account triggers a server-side **temporary ban (1 day)** — the login stays valid, but every request from that account is rejected until it lifts. Use one account per window, or move the extra windows to another provider
+- **Avoid concurrent chat windows on one web account**: the provider may reject or temporarily restrict concurrent generations. Stop and wait if this occurs; for additional concurrent work use another DSH-supported provider, not another web account.
 - **Account display names are the server's masked values**: the web API only returns forms like `192******27` or `lidi*********+mn1@gmail.com`, so the raw email / phone number never reaches the plugin — showing the full identifier is **not possible**. Since 0.1.69 that value is no longer masked a **second** time: before, two Gmail accounts both rendered as `lid***@gmail.com` and looked like the same account
 - **The account library refreshes itself**: the settings panel re-reads it every **3 seconds** while a login flow is in progress (so a captured account shows up on its own — before 0.1.67 you had to close and reopen the panel) and every **30 seconds** when idle (so the account name / limit / failure mark that the probe fills in appear by themselves). The list is only rebuilt when its content actually changed, so it will not steal a click from you.
 - **No native tools**: tool calling is prompting-based. Drift is covered by both the instructions and the parser, but it remains model behaviour
@@ -443,7 +357,7 @@ credential plaintext normally does not travel over HTTP.
 ## Testing
 
 ```bash
-node tests/logic-test.mjs            # 111 assertions across 8 files
+node tests/logic-test.mjs            # 81 logic checks (serialization / tool filtering / JSON repair / SSE / token decode / masking)
 node tests/probe-live.mjs            # raw SSE event stream + timings (--big=N for long prompts)
 node tests/probe-xml-live.mjs        # XML-marker scenario against the live model
 node tests/probe-vision.mjs          # image channel (generates a red/blue PNG, uploads it, asks)
@@ -472,47 +386,29 @@ but only when the array itself is closed (a truncated stream must never be repai
 and an unparsable protocol block is never emitted as answer text again: with no other text in the step it
 reports a retryable `EMPTY_RESPONSE`, otherwise it appends a one-line notice and logs the raw block.
 
-## On "your plugin got my account banned"
+## Safety and account risk
 
-This attribution shows up from time to time. Before blaming the plugin, compare the **sizes** of what actually
-goes into your context.
+This plugin uses **undocumented private web endpoints** from chat.deepseek.com; it is not the official API. The service can change its interfaces or terms at any time, and accounts may be throttled, temporarily restricted, or banned. Browser login, request pacing, session reuse, or a particular transport do **not** guarantee protection from enforcement. Do not rotate accounts, run concurrent windows, or disguise clients to bypass service limits; stop retrying when the service refuses requests and follow its guidance.
 
-**What this plugin contributes**
+For account safety and stability, prefer an official API provider supported by DSH or a local model. Upstream DSH has an official DeepSeek provider, but the version checked for this guide is still prerelease `0.3.0-rc.4` and requires Node `^24.22.3 || >=26.13.1`. Check the DSH version, Node requirement, and upstream documentation first; it is not a drop-in replacement for older DSH installations.
 
-| Source | Size | Decided by |
-|---|---|---|
-| Tool protocol instructions (text written by this plugin) | **3,045 chars ≈ 950 tokens** | this plugin; unchanged for many versions |
-| Tool catalog (rendered by this plugin; content comes from the tools DSH hands over) | long-tail tools collapsed to one line since 0.6.2 — measured **-50%** like-for-like | **how many tool plugins you installed** |
-| Above + system header, in a 61-tool setup | ~64k chars ≈ 16k tokens | the bulk is the tool catalog, not the protocol |
+This package retains the web-login provider for compatibility with existing users. Offline tests cannot verify whether the service will accept a request or guarantee that an account will not be restricted. When reporting a problem, include plugin/DSH versions, time, and redacted error codes only—**never send tokens, cookies, passwords, or complete request headers**.
 
-So the part that can fairly be blamed on this plugin is **those 3,000 characters**.
+**Past successful use is not evidence of safety**
 
-**What actually inflates the context**
+Restriction behavior can vary by account and over time. Do not assume a rate limit is temporary or that a
+backoff will make retries appropriate. If the service refuses or limits requests, stop and follow its guidance.
 
-- **MCP servers** — each one puts its whole tool schema into the context, on **every turn**
-- **Skills** — the more you install, the thicker the system prompt
-- **Jailbreak / "armor-breaking" prompts** — routinely tens of thousands of tokens, and they stay in context
-- **Global injection files** — `~/.dsh/prompt-inject.md` (41 KB on our machine) + `~/.dsh/AGENTS.md` (7 KB),
-  sent **in full, every turn** ≈ 49 KB ≈ 12k tokens, i.e. **16×** this plugin's protocol text
+**Local request-size diagnostics (only when no restriction is active)**
 
-A bigger context means heavier requests per turn, which makes volume/density heuristics more likely to trip.
-**That part has nothing to do with this plugin, and this plugin cannot control it.**
+1. Count configured MCP servers and skills — entries are visible in `~/.dsh/profiles/desktop/cordis.patch.yml`
+2. Check the sizes of `~/.dsh/prompt-inject.md` and `~/.dsh/AGENTS.md`
+3. Review per-turn input under the "Token usage" tab
+4. Disable MCP servers or plugin lines you no longer use; this only reduces local request size and is not a way to bypass a service restriction
 
-**Maintainer's own experience (reference, not a guarantee)**
-
-Five consecutive days of daily use (including tool-call-heavy sessions) with **no ban**; of 178 requests in one
-day, 6 hit the web endpoint's "too frequent" throttle and all recovered after backoff.
-The distinction matters: **throttling is routine and recovers; a ban is a different thing.**
-
-**If you suspect you got hit, check in this order**
-
-1. Count your MCP servers and skills — every line is visible in `~/.dsh/profiles/desktop/cordis.patch.yml`
-2. `wc -c ~/.dsh/prompt-inject.md ~/.dsh/AGENTS.md` — see how large those two files are
-3. Open the "Token usage" tab and look at per-turn input (our median is around 100k tokens; the tool catalog is a small slice)
-4. Disable the MCP servers / plugin lines you do not use (`- id: xxx` + `disabled: true`, takes effect after restart)
-
-Everything this plugin can do about the risk (gating request density, serializing tool calls, session cleanup,
-slimming the tool catalog) is documented in the sections above. **The rest has to come from your own context.**
+These local controls can reduce accidental overlap and unnecessary requests; they do not change server-side
+policy, prevent restrictions, or make a private web API connection compliant. Prefer an official DSH provider
+or a local model when account safety and service support matter.
 
 ## Disclaimer
 

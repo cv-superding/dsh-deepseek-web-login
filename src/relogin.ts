@@ -20,22 +20,19 @@
  * - 匹配用服务端的**脱敏规则**（见 `maskLocalPart`）而不是猜，匹配不上就明说匹配不上。
  */
 
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+import {
+  clearCredential as clearSavedCredential,
+  listSavedCredentials,
+  saveCredential as saveSavedCredential,
+} from './credentials.ts'
 import { webLoginDir } from './paths.ts'
-import { writeJsonAtomic } from './accounts.ts'
 
 export interface CredentialEntry {
   /** 完整邮箱（服务端只给我们脱敏串，这里是我们自己存的原文）。 */
   email: string
   password: string
-}
-
-export interface CredentialFile {
-  version: number
-  note?: string
-  entries: CredentialEntry[]
 }
 
 /** 凭证文件的绝对路径。 */
@@ -61,59 +58,34 @@ export function maskLocalPart(email: string): string | undefined {
   return `${local.slice(0, 4)}${'*'.repeat(local.length - 7)}${local.slice(-3)}${domain}`
 }
 
-/** 容忍坏文件的读取：解析不了、结构不对都当"没有凭证"（不许因此崩掉面板）。 */
+/** 统一读取 credentials.ts 管理的凭据；旧版 entries 格式由该模块兼容迁移。 */
 export function readCredentialEntries(): CredentialEntry[] {
-  const file = credentialsPath()
-  if (!existsSync(file)) return []
-  try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as CredentialFile
-    if (!Array.isArray(parsed?.entries)) return []
-    return parsed.entries
-      .filter((e) => e && typeof e.email === 'string' && typeof e.password === 'string')
-      .map((e) => ({ email: e.email.trim(), password: e.password }))
-      .filter((e) => e.email.length > 0 && e.password.length > 0)
-  } catch {
-    return []
-  }
+  return listSavedCredentials().map(({ email, password }) => ({ email, password }))
 }
 
-/** 原子写（先写临时文件再 rename）—— 半截文件会让下一次启动读不到任何凭证。 */
-export function writeCredentialEntries(entries: readonly CredentialEntry[], note?: string): void {
-  const dir = webLoginDir()
-  mkdirSync(dir, { recursive: true })
-  const payload: CredentialFile = {
-    version: 1,
-    note:
-      note ??
-      '自动重登用的邮箱密码（本机明文存放）。不参与账号导出/导入，不写日志、不打接口以外的任何地方。',
-    entries: entries.map((e) => ({ email: e.email.trim(), password: e.password })),
+/** 写入共享凭据库。note 仅为兼容旧调用方保留，不持久化到密码文件。 */
+export function writeCredentialEntries(entries: readonly CredentialEntry[], _note?: string): void {
+  const incoming = new Set(entries.map((entry) => entry.email.trim().toLowerCase()).filter(Boolean))
+  for (const existing of readCredentialEntries()) {
+    if (!incoming.has(existing.email.toLowerCase())) clearSavedCredential(existing.email)
   }
-  // 🔴 2026-10-10 外部审查 P3：原来 `writeFileSync(tmp, …, 'utf8')` **不带 mode**
-//   ⇒ 临时文件按 umask 落地（POSIX 上通常 0644，同机其它用户可读），
-//   而本文件装的是**邮箱 + 明文密码**（敏感度高于 token 文件），
-//   却没有享受 `accounts.ts:writeJsonAtomic` 的「创建即 0600 + rename 失败清理」。
-// ⇒ 复用那个成熟实现（它也是「原子写 + 0600 + 失败清理」，注释里写了为什么不能事后 chmod）。
-writeJsonAtomic(credentialsPath(), payload)
+  for (const entry of entries) {
+    const email = entry.email.trim()
+    if (email && entry.password) saveSavedCredential(email, { email, password: entry.password })
+  }
 }
 
 /** 新增/更新一条（按邮箱大小写不敏感去重）。 */
 export function saveCredential(email: string, password: string): CredentialEntry[] {
-  const key = email.trim().toLowerCase()
-  if (!key || !password) return readCredentialEntries()
-  const entries = readCredentialEntries().filter((e) => e.email.toLowerCase() !== key)
-  entries.push({ email: email.trim(), password })
-  writeCredentialEntries(entries)
-  return entries
+  const normalizedEmail = email.trim()
+  if (!normalizedEmail || !password) return readCredentialEntries()
+  saveSavedCredential(normalizedEmail, { email: normalizedEmail, password })
+  return readCredentialEntries()
 }
 
 /** 删除一条。返回是否真的删掉了。 */
 export function removeCredential(email: string): boolean {
-  const key = email.trim().toLowerCase()
-  const before = readCredentialEntries()
-  const after = before.filter((e) => e.email.toLowerCase() !== key)
-  if (after.length === before.length) return false
-  writeCredentialEntries(after)
-  return true
+  return clearSavedCredential(email)
 }
 
 /**
@@ -124,9 +96,11 @@ export function credentialForDisplay(
   display: string | undefined,
   entries: readonly CredentialEntry[] = readCredentialEntries(),
 ): CredentialEntry | undefined {
-  const needle = (display ?? '').trim()
+  const needle = (display ?? '').trim().toLowerCase()
   if (!needle) return undefined
-  return entries.find((e) => maskLocalPart(e.email) === needle)
+  const matches = entries.filter((entry) => maskLocalPart(entry.email)?.toLowerCase() === needle)
+  // Masked identities can collide; choosing the first email would risk logging into another account.
+  return matches.length === 1 ? matches[0] : undefined
 }
 
 /** 账号侧需要的最小信息（只取判据用得到的字段，方便单测构造）。 */

@@ -6,12 +6,7 @@
  * 渲染函数返回 React 元素（createElement），React #130 的坑即来自返回非元素。
  */
 import { createElement, useEffect, useRef } from 'react'
-import {
-  pickJsonFile,
-  readImportSource,
-  saveWithPicker,
-  suggestedExportName,
-} from '../file-picker.ts'
+import { pickJsonFile, readImportSource } from '../file-picker.ts'
 import { describeCookieLife } from '../cookies.ts'
 import { accountsSignature, shouldSyncAccounts } from '../account-sync.ts'
 type ClientContext = {
@@ -30,7 +25,7 @@ interface StatusPayload {
   loginCapability?: { processType: string; canOpenWindow: boolean; browser: string | null }
   loginWindowOpen: boolean
   loginProgress: { open: boolean; startedAt?: string; captured?: { token: boolean; cookie: boolean; fingerprint: boolean; wasm: boolean }; lastError?: string; finished?: boolean }
-  fingerprint?: { at: string; url: string; stripped: string[]; pageUa?: string; pageBrands?: string[]; pageWebdriver?: boolean }
+  fingerprint?: { at: string; url: string; pageUa?: string; pageBrands?: string[]; pageWebdriver?: boolean }
   lastLoginResult?: { ok: boolean; message: string; at: string }
   auth: {
     loggedIn: boolean
@@ -43,7 +38,7 @@ interface StatusPayload {
     /** 登录标识类型（主机侧算好）：email / mobile / unknown。只用于打标志。 */
     identifierKind?: 'email' | 'mobile' | 'unknown'
     tokenLength?: number
-    /** 观测到的账号级限制解除时间（毫秒时间戳）。只在**生成请求被拒**时才学到。 */
+    /** 服务端限制时间或本地观察期限（毫秒时间戳）。 */
     limitUntilMs?: number | null
     limitObservedAt?: string | null
     /** 最近一次主动探活成功的时间（ISO）。 */
@@ -539,14 +534,14 @@ function Panel(): any {
 
     // ── 标签栏 + 七个页 ────────────────────────────────────────
     // 原来 7 张卡堆在一页，「找某一项」要滚很久。分组按"什么时候会用它"：
-    //   账号（登录/换号）· 模型（查阅与测试）· Token 统计（用量）· 防风控（限流与清理）·
-    //   传输层（指纹）· 上下文（投喂方式）· 关于（版本与数据位置）
+    //   账号（登录/管理）· 模型（查阅与测试）· Token 统计（用量）· 请求控制（节流与清理）·
+    //   传输层（连接方式）· 上下文（投喂方式）· 关于（版本与数据位置）
     const TAB_KEYS = ['account', 'model', 'token', 'gate', 'transport', 'context', 'about'] as const
     const TAB_LABELS: Record<string, string> = {
       account: '账号',
       model: '模型',
       token: 'Token 统计',
-      gate: '防风控',
+      gate: '请求控制',
       transport: '传输层',
       context: '上下文',
       about: '关于',
@@ -751,8 +746,8 @@ function Panel(): any {
       el(
         'p',
         'dsw-hint',
-        '「用密码自动登录」= 在插件自己的窗口里自动填表提交（页面上下文，避开风控），不必手敲验证码流程之外的东西。' +
-          '「用已保存密码重登」= 掉号后一键恢复；密码是本机明文存的，只在勾选后写入，可随时清除。',
+        '「用密码自动登录」= 在页面上下文中填写并提交凭据；若网页要求验证码或其他验证，请按页面提示完成，插件不会绕过验证。' +
+          '「用已保存密码重登」= 掉号后一键恢复；只在勾选后以明文保存到本机。如需清除，请先退出 DSH，再删除 credentials.json。',
       ),
     )
 
@@ -897,7 +892,7 @@ function Panel(): any {
     const refreshAccountsBtn = el('button', 'dsw-btn ghost', '校验全部') as HTMLButtonElement
     refreshAccountsBtn.title = '对每个账号做一次只读校验（零额度）：刷新登录态、补上账号名、清掉已恢复的失败标记'
     // 「一键重登」（0.6.14，0.6.15 挪到这里）：用本机存的邮箱密码依次自动重登 ——
-    // ⚠️ 位置很重要：第一版挂在"防风控"页的设置卡里，用户在「账号库」里根本找不到
+    // ⚠️ 位置很重要：第一版挂在"请求控制"页的设置卡里，用户在「账号库」里根本找不到
     //（2026-10-01 反馈）。它和「登录新账号」是同一类动作（弄到可用凭证），就该放一起。
     const reloginAllBtn = el('button', 'dsw-btn', '一键重登') as HTMLButtonElement
     reloginAllBtn.title =
@@ -1131,7 +1126,7 @@ function Panel(): any {
       if (item.unverified) title.append(el('span', 'dsw-badge off', '❔ 未校验'))
       const limited = item.limit && Number.isFinite(item.limit.untilMs) && item.limit.untilMs > Date.now()
       if (limited) {
-        title.append(el('span', 'dsw-badge off', `⏳ 受限至 ${shortTime(item.limit.untilMs)}`))
+        title.append(el('span', 'dsw-badge off', `⏳ 限制记录至 ${shortTime(item.limit.untilMs)}`))
       }
       // 徽章从「校验失败」改成**明确的行动指令**：原来只写"失败"，用户不知道该干嘛，
       // 也看不出这号还能不能用。
@@ -1495,6 +1490,7 @@ function Panel(): any {
         // 先重建列表（切号会改状态区），再把结果写回**新**的那一行 —— 顺序反了会被冲掉。
         await loadAccounts()
         await refresh(false)
+        await syncSavedState()
         if (result?.warning) {
           // 网络类失败是「放行 + 提示」：已切换，但没能校验（见宿主 /accounts/switch 的分类处置）。
           const text = `⚠️ ${String(result.warning)}`
@@ -1579,26 +1575,11 @@ function Panel(): any {
         exportBtn.disabled = true
         accountsMsg.textContent = '导出中……'
         try {
-          // 先弹系统「另存为」，内容在用户选完位置后再取（顺序见 file-picker.ts 的注释）。
-          const outcome = await saveWithPicker(suggestedExportName(), async () => {
-            const data = await api('/accounts/export-json', { method: 'POST', body: '{}' })
-            if (!data?.ok) throw new Error(data?.error ?? '读取备份内容失败')
-            const { ok: _ok, ...backup } = data
-            return JSON.stringify(backup, null, 2)
-          })
-
-          if (outcome.kind === 'saved') {
-            accountsMsg.textContent = `已保存：${outcome.name}（含明文凭证，请妥善保管）`
-          } else if (outcome.kind === 'cancelled') {
-            accountsMsg.textContent = '已取消导出。'
-          } else {
-            // 系统「另存为」不可用 → 回退到宿主写插件目录（功能不因此失效，只是不能选位置）
-            const result = await api('/accounts/export', { method: 'POST', body: '{}' })
-            const why = outcome.kind === 'unsupported' ? '当前环境不支持系统另存为' : `系统另存为失败（${outcome.reason}）`
-            accountsMsg.textContent = result?.ok
-              ? `${why}，已改为保存到插件目录：${result.path}`
-              : `导出失败：${result?.error ?? '未知原因'}`
-          }
+          // 凭证备份只由宿主写盘，HTTP 仅返回路径与数量。
+          const result = await api('/accounts/export', { method: 'POST', body: '{}' })
+          accountsMsg.textContent = result?.ok
+            ? `已保存 ${result.count} 个账号：${result.path}（含明文凭证，请妥善保管）`
+            : `导出失败：${result?.error ?? '未知原因'}`
         } catch (error: any) {
           accountsMsg.textContent = `导出失败：${error?.message ?? error}`
         } finally {
@@ -1815,7 +1796,7 @@ function Panel(): any {
         } else if (verifiedAt) {
           rows.push(['登录态探活', `✅ ${relTime(verifiedAt)}通过（后台定时校验，零额度）`])
         }
-        // 让用户能确认「防风控」到底生效成什么样（值来自配置，改配置后重启生效）
+        // 让用户能确认请求控制配置当前的生效值（值来自配置，改配置后重启生效）
         const interval = status.config?.minRequestIntervalMs
         if (interval !== undefined) {
           rows.push([
@@ -1832,8 +1813,8 @@ function Panel(): any {
         rows.push([
           '登录方式',
           available
-            ? available.canOpenWindow
-              ? '插件自开窗口（Electron 主进程，带指纹伪装）'
+              ? available.canOpenWindow
+              ? '插件自开窗口（Electron 主进程，环境指纹按原样报告）'
               : available.browser
                 ? `用真实浏览器登录（${available.browser} + 调试协议，自动读取凭证）`
                 : '未找到 Edge/Chrome：请用「用我的默认浏览器登录」+ 手动粘贴 token'
@@ -1855,21 +1836,17 @@ function Panel(): any {
       if (status.loginProgress?.lastError && status.loginWindowOpen) {
         rows.push(['窗口提示', status.loginProgress.lastError])
       }
-      if (status.fingerprint && status.fingerprint.stripped.length > 0) {
-        rows.push(['指纹清理', `已剔除 ${status.fingerprint.stripped.length} 个 Electron 头：${status.fingerprint.stripped.join(', ')}`])
-      } else if (status.loginWindowOpen) {
-        rows.push(['指纹清理', '窗口已打开（尚未命中需要清理的头）'])
+      if (status.loginWindowOpen && !status.fingerprint) {
+        rows.push(['登录环境', '按原样报告，不隐藏插件身份'])
       }
       if (status.fingerprint?.pageUa) {
-        const bad = /electron/i.test(status.fingerprint.pageUa)
-        rows.push(['页面看到 UA', `${bad ? '⚠️ 仍含 Electron：' : '✅ '}${status.fingerprint.pageUa}`])
+        rows.push(['页面报告 UA（原样）', status.fingerprint.pageUa])
       }
       if (status.fingerprint?.pageBrands?.length) {
-        const dirty = status.fingerprint.pageBrands.filter((b) => /electron|dsh/i.test(b))
-        rows.push(['页面品牌', `${dirty.length ? `⚠️ ${dirty.join(', ')}` : '✅ '}${status.fingerprint.pageBrands.join(', ')}`])
+        rows.push(['页面报告品牌（原样）', status.fingerprint.pageBrands.join(', ')])
       }
       if (status.fingerprint?.pageWebdriver !== undefined) {
-        rows.push(['webdriver', status.fingerprint.pageWebdriver ? '⚠️ true（自动化痕迹）' : '✅ false'])
+        rows.push(['页面报告 webdriver（原样）', String(status.fingerprint.pageWebdriver)])
       }
       // ⚠️ 0.1.82：这一段必须在 renderKv 之前 —— 此前 `renderKv(rows)` 在它上面，
       // 「宿主进程」这一行 push 进去时表格已经画完了 ⇒ **那行永远不显示**，
@@ -1891,7 +1868,7 @@ function Panel(): any {
         browserBtn.textContent = capability.canOpenWindow ? '浏览器窗口登录' : capability.browser ? `用 ${capability.browser} 登录` : '浏览器窗口登录'
         browserBtn.disabled = !capability.canOpenWindow && !capability.browser
         browserBtn.title = capability.canOpenWindow
-          ? '插件自己开窗口（带指纹伪装）'
+          ? '插件自己开窗口（登录环境按原样报告，不隐藏身份）'
           : capability.browser
             ? `拉起真实的 ${capability.browser}（独立 profile）完成登录，插件通过调试协议读取登录态`
             : '既不能开窗口也没找到 Edge/Chrome：请用「用我的默认浏览器登录」+ 手动粘贴 Token'
@@ -1955,12 +1932,11 @@ function Panel(): any {
       }
     }
 
-    // ── 请求节流卡：并发开关 + 间隔区间 + 会话清理 ──
-    // 这三项直接决定会不会被账号级限流（实测双窗口并发 6 分钟内被限制 1 天），
-    // 所以不该只藏在配置文件里 —— 界面上直接可调，改完即时生效并落盘。
+    // ── 请求控制卡：并发开关 + 间隔区间 + 会话清理 ──
+    // 这些设置控制插件内部请求排队、间隔与临时会话清理；它们不改变服务端规则，也不保证账号安全。
     const gateCard = el('div', 'dsw-card boxed')
-    gateCard.append(el('div', 'dsw-cardhead', '请求节流（防风控）'))
-    gateCard.append(el('p', 'dsw-carddesc', '决定会不会被账号级限流。改完即时生效并落盘，不用重启。'))
+    gateCard.append(el('div', 'dsw-cardhead', '请求控制与节流'))
+    gateCard.append(el('p', 'dsw-carddesc', '控制本机请求排队、间隔与清理任务；不能绕过服务限制或保证账号安全。改完即时生效并落盘。'))
 
     const rangeInput = (): HTMLInputElement => {
       const input = el('input', 'dsw-range') as HTMLInputElement
@@ -2207,7 +2183,7 @@ function Panel(): any {
       const base =
         minutes === 0
           ? '关闭时不会自动换号 —— 当前账号一直用到你手动切换为止。'
-          : `每 ${minutes} 分钟换到账号库里的下一个可用账号（失效或正在受限的会跳过；可用的不足两个就不换）。` +
+          : `每 ${minutes} 分钟尝试轮换到下一个可用账号；当前账号被限制或近期被限流时会暂停轮换，受限账号也不会作为目标。` +
             '换号会让投喂链断掉：下一轮要全量重发，历史图也要重新上传 —— 间隔越短，这个代价出现得越频繁。' +
             // 2026-10-01：用户两次被"同一个窗口聊着聊着网页端多出一个会话"搞懵，都没意识到中间换过号。
             // 换号必然新开会话（旧会话属于旧账号、新账号看不到），这件事必须写在开关旁边。
@@ -2216,14 +2192,8 @@ function Panel(): any {
       // 换号那一轮任务会"突然变慢"（全量重发 + 重建会话）。把上一次换号的时间与两端摆出来，
       // 用户看到没来由的卡顿时有地方对原因 —— 否则那只是个无法解释的变慢。
       const last = lastAutoSwitchInfo
-      // 顺手说清**为什么**换的：按时间轮换与"原账号出问题提前换走"，在用户眼里都是
-      // "任务突然变慢"，但后者意味着这个号刚出事 —— 而且它也解释了"为什么没等满间隔就换了"。
-      const why =
-        last?.reason === 'recently-throttled'
-          ? '，原账号刚被限流'
-          : last?.reason === 'current-unusable'
-            ? '，原账号不可用'
-            : ''
+      // 说明提前切换仅用于明确授权失效；服务端限制不会自动换号。
+      const why = last?.reason === 'current-unusable' ? '，原账号授权失效' : ''
       swHint.textContent = last
         ? `${base}上次自动换号：${shortTime(last.at)}（${last.from} → ${last.to}${why}）。`
         : base
@@ -2239,7 +2209,7 @@ function Panel(): any {
     //   · 「允许并发」＝ 对 DeepSeek **同时发两条请求**，实测 6 分钟就能换来 1 天封禁；
     //   · 这个开关   ＝ 模型一轮里发**几个工具调用**。工具在 DSH 侧执行（读文件、跑命令），
     //                   **不产生任何 DeepSeek 请求** ⇒ 对网页端完全不可见。
-    // 所以它跟风控的关系只在"请求数"上：关掉 ⇒ 每个工具各占一轮 ⇒ 总请求数变多、任务更慢。
+    // 关掉后每个工具各占一轮，会增加 chat 回合数并延长任务；它不改变服务端的请求限制。
     const serialRow = el('div', 'dsw-field')
     const serialMain = el('div', 'dsw-field-main')
     serialMain.append(el('div', 'dsw-field-title', '允许并行调用工具'))
@@ -2350,9 +2320,7 @@ function Panel(): any {
     gateCard.append(cleanupHint)
 
     // ── 会话清理的三个区间（只在「延迟」模式显示）──────────────────────
-    // 为什么这三个参数也要"上下限 + 随机"：它们原来都是**死值** —— 攒到第 8 个就动手、
-    // 正好等 90 秒、逐个删除时请求连发。固定值方差≈0，本身就是机器特征；真人不会这么精确。
-    // 所以每个参数给一对上下限，实际取值在区间内**随机抽**（阈值/等待每轮重抽，删除间隔每次重抽）。
+    // 批次大小、等待时间与逐条删除间隔均可配置为范围，以便控制清理任务的本机负载。
     const cleanupRanges = el('div')
     cleanupRanges.style.display = 'none'
     gateCard.append(cleanupRanges)
@@ -2573,7 +2541,8 @@ function Panel(): any {
 
     // ── Token 统计页 ──────────────────────────────────────────────────
     // 数据源：宿主的 `/usage`（`<数据目录>/usage/*.jsonl`，按天分文件，保留 90 天）。
-    // 与「防风控」页的调用台账是**两份存储**：那边只留 7 天、管请求密度与失败分类；
+    // 与「请求控制」页的调用台账是**两份存储**：那边只留 7 天、管本机请求间隔与失败分类；
+
     // 这边 90 天、只看烧了多少 token。合并成一份会让两边的保留期互相迁就。
     const fmtTokens = (n: number): string => {
       if (!Number.isFinite(n) || n <= 0) return '0'
@@ -3110,32 +3079,25 @@ function Panel(): any {
 
     const riskCard = el('div', 'dsw-card boxed')
     riskCard.append(el('div', 'dsw-cardhead', '关于「自动换号」（默认关闭）'))
-    riskCard.append(el('p', 'dsw-carddesc', '按时间轮换账号，把请求密度摊薄。'))
     riskCard.append(
       el(
         'p',
-        'dsw-hint',
-        '💡 账号库支持一键手动切换；「防风控」页的「自动换号」滑块可以让它按时间轮换 —— ' +
-          '但默认是关闭的，因为下面这些理由仍然成立：开它是在拿「降低机器特征」换「摊薄单账号密度」。',
+        'dsw-carddesc',
+        '启用后会按设置切换请求使用的账号，也可能在当前账号凭证失效或受限时切换；这不会解除服务端限制，也不能保证后续请求成功。',
       ),
     )
     riskCard.append(
       el(
         'p',
         'dsw-hint',
-        '参考项目切的是「CLI 下次启动用哪个账号」——服务端看不到；而我们每次对话都实时发请求。' +
-          '真人不会在几分钟内换一个账号接着发消息，自动换号是极强的机器行为特征，' +
-          '与本插件在传输层指纹、随机间隔、会话清理上「降低机器可识别性」的努力直接冲突。' +
-          '⇒ 所以它默认关闭，而且判据只看时间、不看限流状态（"一被限流就换"更糟：同一出口 IP 上多号交替活跃，更像有组织的规避）。',
+        '自动换号默认关闭。不要把它用于绕过限流、禁言、封禁或其他服务限制；遇到拒绝或限制时应停止请求，并按服务方提示处理。',
       ),
     )
     riskCard.append(
       el(
         'p',
         'dsw-hint',
-        '另外：同一服务商会把多账号关联起来（同设备 / 同 IP / 同指纹 / 相近的行为模式）。' +
-          '一旦被判定为同一人的多开小号，处置通常比单账号超频更重，而且可能波及全部关联账号。' +
-          '所以账号库的目标是「在自己的多个正常账号之间切换更省事」，不是「靠轮换把限流绕过去」。',
+        '账号可能会被服务方关联。手动切换用于选择你有权使用的账号，不会清除账号、设备或网络上的服务端限制。',
       ),
     )
     aboutPane.append(riskCard)
@@ -3275,8 +3237,8 @@ function Panel(): any {
       maxValue.textContent = `${hi}ms`
       intervalHint.textContent =
         lo === hi
-          ? `固定间隔 ${lo}ms（上下限相等）。建议拉开成区间 —— 固定值方差≈0，是明显的「定时器特征」。`
-          : `实际等待在 ${lo}~${hi}ms 之间随机取值（均值约 ${Math.round((lo + hi) / 2)}ms）。`
+          ? `固定间隔 ${lo}ms（上下限相等）。`
+          : `实际等待在 ${lo}~${hi}ms 之间取值（均值约 ${Math.round((lo + hi) / 2)}ms）。`
 
       presetCtrl.textContent = ''
       const presets: { min: number; max: number }[] =
@@ -3367,7 +3329,7 @@ function Panel(): any {
             ? '立即：调用结束后 1.5 秒删掉（老行为，每轮多一个删除请求）。'
             : `延迟：这一轮攒够 ${g.cleanup?.batchSize ?? 8} 个、或最多等 ` +
               `${Math.round((g.cleanup?.delayMs ?? 90_000) / 1000)} 秒就集中清理，并优先用一个请求批量删 ——` +
-              '减少「每轮建一个立刻删一个」的机器特征。上面三个区间决定"这一轮具体攒几个 / 等多久"。'
+              '减少逐轮创建和删除临时会话的操作。上面三个区间决定"这一轮具体攒几个 / 等多久"。'
     }
 
     const saveGate = async (patch: {

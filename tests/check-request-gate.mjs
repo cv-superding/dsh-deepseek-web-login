@@ -85,7 +85,7 @@ function fakeClock() {
 
 console.log('请求闸门：')
 
-await test('默认是随机区间 2~4 秒（切勿改成固定值：方差≈0 就是定时器特征）', () => {
+await test('默认本机调用间隔范围为 2~4 秒', () => {
   assert.equal(DEFAULT_MIN_REQUEST_INTERVAL_MS, 2_000)
   assert.equal(DEFAULT_MAX_REQUEST_INTERVAL_MS, 4_000)
   assert.ok(
@@ -359,7 +359,7 @@ await test('推荐档位里含默认区间（设置页的「推荐」按钮不�
   )
 })
 
-await test('间隔在区间内随机取值 —— 不同随机源得到不同等待（消除定时器特征）', async () => {
+await test('间隔在配置范围内取值 —— 不同随机输入对应不同等待时间', async () => {
   const got = []
   for (const r of [0, 0.25, 0.5, 0.75, 1]) {
     const clock = fakeClock()
@@ -517,7 +517,7 @@ test('语义：只传 minIntervalMs 时，max 会跟随 min（退化为固定间
 test('回归：设置页保存 2000~4000 后重启，恢复出来必须仍是 2000~4000', () => {
   // 2026-09-12 实测事故：宿主 index.ts 启动时只把 min 传给了 createRequestGate，
   // 于是保存好的 2000~4000 随机区间在每次重启后 silently 变成固定 2000ms ——
-  // 固定间隔是最典型的机器特征，而用户从界面上看不出来（日志里只显示"区间 2000~2000"）。
+  // 若上下限被错误覆盖，用户从界面上可能看不出范围已经退化（日志只会显示"区间 2000~2000"）。
   const saved = { allowConcurrent: false, minRequestIntervalMs: 2000, maxRequestIntervalMs: 4000 }
   const reborn = createRequestGate({
     allowConcurrent: saved.allowConcurrent,
@@ -632,7 +632,7 @@ test('🔴 滚动窗口限速：窗口内超过上限 ⇒ 长休（小间隙洗�
   )
 })
 
-test('🔴 滚动窗口限速：典型封号节奏（十几发一波 + 小间隙）也拦得住', async () => {
+test('🔴 滚动窗口限速：短时间内累计超过上限后触发长休', async () => {
   const ctx = makeClockGate({ longRunThreshold: 0, rateWindowMs: 600_000, rateMaxInWindow: 6 })
   await runBurst(ctx, 4)
   ctx.tick(90_000) // 歇 90 秒（远小于窗口 ⇒ 不该洗掉计数）

@@ -257,7 +257,7 @@ Rules:
 10. Each call must run on its own: no shared shell variables, no dependence on another call in the same batch.`
 
 /**
- * 「一次只调用一个工具」版协议指令 —— **0.5.0 起的默认**（用户可在「防风控」页切回批量）。
+ * 「一次只调用一个工具」版协议指令 —— **0.5.0 起的默认**（用户可在「请求控制」页切回批量）。
  *
  * 只有 rule 1 / 2 / 9 / 10 不同（rule 2 在串行模式下按**单数**写：确实只有一个调用）。
  * rule 3~8 **必须与上面那份逐字相同** —— 那几条是 JSON 正确性的防线

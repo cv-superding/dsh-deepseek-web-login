@@ -23,8 +23,15 @@ import { join } from 'node:path'
 const HOME = mkdtempSync(join(tmpdir(), 'dsh-netdiag-'))
 process.env.DSH_HOME = HOME
 
-const { consumeProbeRequest, probeRequestPath, probeStreamingSupport, runNetFetchDiagnostics, writeProbeRequest } =
-  await import('../src/net-diagnostics.ts')
+const {
+  checkAuthenticatedConnectivity,
+  consumeProbeRequest,
+  probeRequestPath,
+  probeStreamingSupport,
+  runNetFetchDiagnostics,
+  writeProbeRequest,
+} = await import('../src/net-diagnostics.ts')
+const diagnosticsSource = readFileSync(new URL('../src/net-diagnostics.ts', import.meta.url), 'utf8')
 // electronNetFetch 归 transport 层（net-diagnostics 复用它的实现）
 const { electronNetFetch } = await import('../src/transport.ts')
 
@@ -93,6 +100,43 @@ await run('非 Electron 环境：诊断返回 ok:false 并说明原因，不抛�
 await run('非 Electron 环境：即使 auth 缺失 + 要求 stream 也不会崩', async () => {
   const result = await runNetFetchDiagnostics(undefined, 'stream')
   assert.equal(result.ok, false, '拿不到 net.fetch 时应在第一步就返回')
+  assert.equal(result.mode, 'stream', 'legacy mode 仍可识别')
+})
+
+await run('鉴权连通性探测只回传状态并取消响应体', async () => {
+  const secretBody = 'private account response content'
+  let cancelled = false
+  const fakeFetch = async (url, init) => {
+    assert.equal(url, 'https://chat.deepseek.com/api/v0/users/current')
+    assert.ok(init.headers.authorization.startsWith('Bearer '))
+    return {
+      ok: true,
+      status: 200,
+      body: { cancel: async () => { cancelled = true } },
+      text: async () => secretBody,
+      json: async () => ({ secretBody }),
+    }
+  }
+  const auth = { token: 'test-token', userAgent: 'test-agent' }
+  const result = await checkAuthenticatedConnectivity(fakeFetch, auth, 'test transport')
+  assert.equal(result.ok, true)
+  assert.equal(result.status, 200)
+  assert.equal(cancelled, true, 'body should be cancelled rather than consumed')
+  assert.equal(JSON.stringify(result).includes(secretBody), false, 'authenticated response body must not be returned')
+})
+
+await run('诊断源码没有第三方指纹请求、指纹结果或 completion 请求', async () => {
+  for (const forbidden of ['tls.peet.ws', 'ja3_hash', 'ja4:', 'http2_hash', 'user_agent:']) {
+    assert.equal(diagnosticsSource.includes(forbidden), false, `unexpected diagnostic data: ${forbidden}`)
+  }
+  assert.equal(diagnosticsSource.includes('streamWebCompletion'), false)
+  assert.equal(diagnosticsSource.includes('scheduleDeleteSession'), false)
+  assert.equal(diagnosticsSource.includes('/chat/completion'), false)
+})
+
+await run('诊断源码不读取任何 HTTP response body', async () => {
+  assert.equal(diagnosticsSource.includes('response.text('), false)
+  assert.equal(diagnosticsSource.includes('response.json('), false)
 })
 
 // ── 流式探针本身必须可信：正反两向都验，避免"永远绿灯" ──────────────

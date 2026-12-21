@@ -29,6 +29,7 @@ const {
   saveCredential,
   selectReloginTargets,
 } = await import('../src/relogin.ts')
+const { clearAllCredentials, saveCredential: saveUiCredential } = await import('../src/credentials.ts')
 const { buildAutoLoginExpression } = await import('../src/browser-login.ts')
 const { readFileSync } = await import('node:fs')
 
@@ -56,14 +57,19 @@ test('本地部分太短 ⇒ 不猜（返回 undefined）', () => {
   assert.equal(maskLocalPart('ab@gmail.com'), undefined)
   assert.equal(maskLocalPart('没有@的串'), undefined)
 })
-test('按脱敏名找凭证：命中；对不上就是 undefined（不许模糊匹配）', () => {
+test('按脱敏名唯一匹配；对不上或发生碰撞时 fail-closed', () => {
   const entries = [{ email: 'davidciwu33+w6@gmail.com', password: 'p' }]
   assert.equal(credentialForDisplay('davi*******+w6@gmail.com', entries)?.password, 'p')
-  // 同前缀不同尾号 —— 这条最重要：绝不能拿 +w5 的密码去登 +w6
+  assert.equal(credentialForDisplay('DAVI*******+W6@GMAIL.COM', entries)?.password, 'p')
+  // 同前缀不同尾号 —— 绝不能拿 +w5 的密码去登 +w6。
   assert.equal(credentialForDisplay('davi*******+w5@gmail.com', entries), undefined)
-  // 域名不同
   assert.equal(credentialForDisplay('davi*******+w6@other.com', entries), undefined)
   assert.equal(credentialForDisplay(undefined, entries), undefined)
+  const collision = [
+    { email: 'davidciwu33+w6@gmail.com', password: 'one' },
+    { email: 'davidciwu34+w6@gmail.com', password: 'two' },
+  ]
+  assert.equal(credentialForDisplay('davi*******+w6@gmail.com', collision), undefined)
 })
 
 // ── 凭证读写（原子、大小写不敏感去重、坏文件不崩） ──────────────────────────
@@ -78,6 +84,13 @@ test('写入 / 读取 / 去重 / 删除', () => {
   assert.equal(removeCredential('a@x.com'), false, '删过了再删应返回 false')
   assert.equal(readCredentialEntries().length, 1)
   assert.ok(credentialsPath().includes('web-login'), '凭证应落在 web-login 目录下')
+})
+test('设置页保存的密码可以被自动重登模块读取', () => {
+  clearAllCredentials()
+  saveUiCredential('acc_1', { email: 'davidciwu33+w4@gmail.com', password: 'ui-pw' })
+  const entries = readCredentialEntries()
+  assert.equal(entries.length, 1, '设置页保存的凭证不能被另一种格式吞掉')
+  assert.equal(credentialForDisplay('davi*******+w4@gmail.com', entries)?.password, 'ui-pw')
 })
 
 // ── 挑"该重登"的账号 ──────────────────────────────────────────────────────
@@ -155,6 +168,15 @@ test('页面登录脚本：网址/密码里的特殊字符不会破坏脚本', (
 })
 
 // ── 接线守卫：判据写好了必须真的被调用 ────────────────────────────────────
+test('清除当前账号密码时，也能精确删除旧版按脱敏邮箱存储的凭据', () => {
+  const src = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8')
+  const start = src.indexOf("route === '/credentials/clear'")
+  const end = src.indexOf("route === '/status'", start)
+  assert.ok(start >= 0 && end > start, '凭据清除路由应保持可定位')
+  const route = src.slice(start, end)
+  assert.ok(route.includes('readAccount(activeId)'), '清除旧格式凭据需要读取当前账号标识')
+  assert.ok(route.includes('credentialForDisplay('), '只按精确脱敏身份定位，不许清除任意账号密码')
+})
 test('index.ts 真的接上了：自动重登 + 一键重登 + 定时检查读开关', () => {
   const src = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8')
   assert.ok(src.includes('autoReloginOne('), '必须定义/调用 autoReloginOne')
@@ -164,6 +186,34 @@ test('index.ts 真的接上了：自动重登 + 一键重登 + 定时检查读�
     /setInterval\([\s\S]{0,1200}?readGateSettings\(\)\?\.autoRelogin !== true/.test(src),
     '定时检查必须每轮重读设置（否则开关要重启才生效）',
   )
+})
+test('切换账号后刷新当前账号的已保存密码按钮状态', () => {
+  const src = readFileSync(new URL('../src/client/index.ts', import.meta.url), 'utf8')
+  const start = src.indexOf('const switchToAccount = async')
+  const end = src.indexOf('const removeAccountById = async', start)
+  const switcher = src.slice(start, end)
+  assert.ok(start >= 0 && end > start, '账号切换处理函数应可定位')
+  assert.match(switcher, /await loadAccounts\(\)[\s\S]{0,120}?await refresh\(false\)[\s\S]{0,120}?await syncSavedState\(\)/)
+})
+test('浏览器登录记住密码按捕获完成后的账号 id 保存，不覆盖之前活动账号', () => {
+  const src = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8')
+  const start = src.indexOf("route === '/login/browser'")
+  const end = src.indexOf("route === '/login/external'", start)
+  assert.ok(start >= 0 && end > start, '浏览器登录路由应保持可定位')
+  const route = src.slice(start, end)
+  const commitAt = route.indexOf('const commit = commitCapturedAuth(commitAuth)')
+  const saveAt = route.indexOf('saveLoginCredential(')
+  assert.ok(commitAt >= 0 && saveAt > commitAt, '必须先提交并识别本次捕获账号，再保存密码')
+  assert.match(route.slice(saveAt - 180, saveAt + 40), /commit\.recordId/, '密码别名必须绑定本次提交的账号 id')
+})
+test('一键重登按当前账号的已验证显示身份匹配密码，不使用账号 id 别名兜底', () => {
+  const src = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8')
+  const start = src.indexOf("route === '/login/browser'")
+  const end = src.indexOf("route === '/login/external'", start)
+  const route = src.slice(start, end)
+  assert.match(route, /freshBody\?\.useSaved === true \? credentialForDisplay\(activeRecord\?\.user\?\.display\) : undefined/)
+  assert.ok(!route.includes('loadCredential(activeAccountId()'), '账号 id 不能单独作为密码归属证明')
+  assert.ok(!route.includes('anyCredential()'), '不能在活动账号无匹配密码时猜用其它账号')
 })
 test('browser-login 的自动登录失败不会掐死手动路径', () => {
   const src = readFileSync(new URL('../src/browser-login.ts', import.meta.url), 'utf8')

@@ -1011,6 +1011,23 @@ test('★ 首个键不是 tool_calls 的调用也要认（现场漂移形态）'
   }
 })
 
+const UNTERMINATED_DRIFTED =
+  '```dsh-tool\n{"tool_ancestors":["read"],"tool_calls":[{"name":"read","arguments":{"path":"a.txt"}}]}'
+
+test('★ 未闭合 dsh-tool 围栏中的前置字段调用也要在 flush 时提取', () => {
+  for (const [label, chunks] of [
+    ['整块', [UNTERMINATED_DRIFTED]],
+    ['逐字符', [...UNTERMINATED_DRIFTED]],
+    ['按行', UNTERMINATED_DRIFTED.split(/(?<=\n)/)],
+  ]) {
+    const { calls, text } = feedFenced(chunks)
+    assert.equal(calls.length, 1, `${label}：flush 必须提取到调用`)
+    assert.equal(calls[0].name, 'read', `${label}`)
+    assert.ok(!text.includes('```'), `${label}：围栏标签漏进正文 ${JSON.stringify(text)}`)
+    assert.ok(!text.includes('tool_calls'), `${label}：调用原文漏进正文 ${JSON.stringify(text)}`)
+  }
+})
+
 test('★ 裸 JSON + 前置字段：前缀长于 HOLD_BACK 窗口时逐字符也不能漏', () => {
   // `{"tool_ancestors":["read"],"tool_calls":` 有 38 字符 ⇒ 末尾 32 字窗口里已经找不到
   // 那个 `{`，`partialMarkerSuffixLength` 判不出该扣留（旧的 starter 清单只覆盖

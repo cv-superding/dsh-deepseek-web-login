@@ -24,6 +24,12 @@
  * 两者都以 **秒** 为单位（Unix epoch），本模块统一换算成**毫秒**。
  */
 
+/** 判断 cookie 域是否属于 DeepSeek，拒绝仅包含品牌字样的相似域名。 */
+export function isDeepSeekCookieDomain(domain: unknown): boolean {
+  const normalized = String(domain ?? '').trim().toLowerCase().replace(/^\.+/, '').replace(/\.+$/, '')
+  return normalized === 'deepseek.com' || normalized.endsWith('.deepseek.com')
+}
+
 export interface CookieMeta {
   /** cookie 名。 */
   name: string
@@ -53,10 +59,9 @@ export function readCookieExpiry(raw: any): { session: boolean; expiresAt?: numb
 /**
  * 从任意来源的 cookie 数组里挑出目标域的，转成 `CookieMeta`。
  *
- * ⚠️ `filter` 由调用方给出、且**必须与该处拼 cookie 头的过滤条件逐字一致**：
- * 这些元信息要描述的正是"请求里实际带上的那批 cookie"。两条捕获路径原本的过滤条件
- * 不同（真实浏览器那条用 `deepseek`，Electron 那条用 `deepseek.com`），
- * 这里刻意不强行统一 —— 统一就等于改了请求头内容，而那个改动是没法靠单测兜住的。
+ * `filter` 由调用方给出、且必须与拼 cookie 头的过滤条件一致；
+ * 元信息要描述的正是"请求里实际带上的那批 cookie"。两条登录路径共用
+ * `isDeepSeekCookieDomain`，避免把相似域名的 cookie 一并带进请求。
  */
 export function pickCookieMeta(
   cookies: readonly any[],

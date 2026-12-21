@@ -126,7 +126,7 @@ function countOf(haystack, needle) {
   return haystack.split(needle).length - 1
 }
 
-test('webapi 的两条 AUTH 路径（HTTP 401/403、信封 40003/40001）都问了 canFailover(\'auth\')', () => {
+test('webapi 的 AUTH 路径（HTTP 401/明确授权 403、信封 40003/40001）都问了 canFailover(\'auth\')', () => {
   const n = countOf(webapiSrc, "canFailover('auth')")
   assert.ok(n >= 2, `webapi.ts 里 canFailover('auth') 出现 ${n} 次，应 ≥ 2（HTTP 那条 + 信封那条）`)
 })
@@ -146,16 +146,14 @@ test('三个抛出点都带了条件式退避（都引用了两档常量）', ()
   }
 })
 
-test('宿主 canFailover 的 kind 含 auth，且真的走 hasFailoverCandidate 这条判据', () => {
+test('宿主只为明确 AUTH 暴露 failover；限制和限流路径不进入该判据', () => {
   assert.ok(
-    /canFailover\s*=\s*\(\s*kind\?:\s*'muted'\s*\|\s*'throttled'\s*\|\s*'auth'/.test(indexSrc),
-    'index.ts 的 canFailover 签名必须接受 auth',
+    /const canFailover = \(_kind\?: 'auth'\)/.test(indexSrc),
+    'index.ts 的 canFailover 只应接收 auth 判据',
   )
-  assert.ok(indexSrc.includes('hasFailoverCandidate('), 'index.ts 必须用 hasFailoverCandidate 做判断')
-  assert.ok(
-    /if \(kind === 'throttled'/.test(indexSrc),
-    'throttled 的窗口/冷却判据不能被删掉（auth 只是**不过**它，不是删掉它）',
-  )
+  assert.ok(indexSrc.includes('canFailover,'), '宿主必须把 AUTH failover 判据注入适配器')
+  assert.ok(!webapiSrc.includes("canFailover('muted')"), '账号限制不得调用 failover')
+  assert.ok(!webapiSrc.includes("canFailover('throttled')"), '限流不得调用 failover')
 })
 
 console.log(`\n[auth-failover] ${passed}/${passed + failures.length} 通过`)

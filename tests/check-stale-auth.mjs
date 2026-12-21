@@ -76,11 +76,12 @@ function putAccount({ token = TOKEN, lastVerifyError, lastVerifiedAt, id = 'acc_
 }
 
 /** 跑一次适配器流，返回「发了几次请求」与错误。 */
-async function runAdapter({ token = TOKEN } = {}) {
+async function runAdapter({ token = TOKEN, restrictionUntilMs } = {}) {
   const calls = []
   const adapter = createAdapter({
     getAuth: () => ({ ...AUTH, token }),
     config: { logger: undefined },
+    ...(restrictionUntilMs === undefined ? {} : { getRestrictionUntilMs: () => restrictionUntilMs }),
     streamCompletion: (_auth, params) => {
       calls.push(params)
       return (async function* () {
@@ -103,10 +104,11 @@ async function runAdapter({ token = TOKEN } = {}) {
 
 // ── 1) 失败串的分类：授权类才拦 ──────────────────────────────────────────
 
-await test('授权类失败串：英文 / 状态码 / 中文 三种形态都认得', () => {
+await test('明确的授权失败可判失效；403 本身不足以判定凭证失效', () => {
   assert.equal(isAuthFailureMessage('Authorization Failed (invalid token)'), true)
   assert.equal(isAuthFailureMessage('users/current HTTP 401'), true)
-  assert.equal(isAuthFailureMessage('users/current HTTP 403'), true)
+  assert.equal(isAuthFailureMessage('users/current HTTP 403'), false)
+  assert.equal(isAuthFailureMessage('users/current HTTP 403: Authorization Failed (invalid token)'), true)
   assert.equal(
     isAuthFailureMessage('DeepSeek 网页授权失败：Authorization Failed —— 登录态已过期或无效，请到…重新登录'),
     true,
@@ -123,7 +125,7 @@ await test('🔴 网络类失败串必须**不**认（认了 = 一次断网锁�
   assert.equal(isAuthFailureMessage('connect ECONNREFUSED 127.0.0.1:7897'), false)
 })
 
-await test('裸数字不算授权失败（只认 HTTP 401/403 这个形态）', () => {
+await test('裸数字不算授权失败（只认明确 HTTP 401 这个形态）', () => {
   assert.equal(isAuthFailureMessage('重试 403 次后放弃'), false)
   assert.equal(isAuthFailureMessage('已发出 401 个请求'), false)
   assert.equal(isAuthFailureMessage(''), false)
@@ -197,6 +199,17 @@ await test('🔴 账号已被标记授权失效 ⇒ **一次请求都不发**，
   // 错误里必须给出**两条**出路：重新登录（正解）+ 校验全部（误判时的出口）
   assert.match(String(error?.message), /重新登录/)
   assert.match(String(error?.message), /校验全部/)
+})
+
+await test('账号存在未解除的服务端限制记录 ⇒ 不发请求且返回 ACCOUNT_RESTRICTED', async () => {
+  resetAccounts()
+  putAccount()
+  const untilMs = Date.now() + 60_000
+  const { calls, error } = await runAdapter({ restrictionUntilMs: untilMs })
+  assert.equal(calls.length, 0, '限制窗口内不应再次向网页端发送请求')
+  assert.equal(error?.code, 'ACCOUNT_RESTRICTED')
+  assert.equal(error?.mutedUntilMs, untilMs)
+  assert.match(String(error?.message), /本次请求未发送/)
 })
 
 await test('🔴 同样是"探活失败"，失败串是网络类 ⇒ 照常发（防误锁健康账号）', async () => {

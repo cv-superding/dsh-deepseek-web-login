@@ -1,26 +1,12 @@
 /**
  * 把「登录态」装进传输层浏览器的**页面里**（localStorage）。
  *
- * ## 为什么必须有这个
+ * ## 页面登录态字段
  *
- * 传输层的请求确实是**真浏览器页面**发出的（见 `browser-transport.ts`：
- * `Runtime.evaluate` 里跑 `fetch`，响应用 `Runtime.addBinding` 分块回传）——
- * 也就是说 TLS/JA3、HTTP2、`Sec-Fetch-*`、`Origin`、cookie 罐、`x-device-id`
- * 全都是那个浏览器的，这一层没问题。
- *
- * 问题在**页面自己的状态**：我们此前只装了 cookie（`Network.setCookie`），
- * 而网页端的登录态读的是 `localStorage.userToken`。于是出现一个真人身上
- * 不可能出现的组合：
- *
- *   - 页面站在 `chat.deepseek.com` 上，站点 JS 认为**未登录**（渲染登录页）；
- *   - 而我们发出的请求带着合法的 `Authorization: Bearer …`。
- *
- * 站点自己的 JS 从来没跑起来过 ⇒ 没有会话列表轮询、没有长连接、没有任何
- * 由页面自发产生的活动。它只是一个"只等我们下命令"的空壳页。
- *
- * 把 `userToken` 写回页面 ⇒ 站点自己的应用真的跑起来，由它自己产生心跳。
- * 这才是"一直像真人开着的标签页"，而不是我们**自己造**一个定时 ping
- * （定时 ping 的固定周期本身就是一种模式，见 MEMORY 里"别自己造模式"那条）。
+ * 传输层使用 CDP 在浏览器页面上下文执行 fetch（见 `browser-transport.ts`）。
+ * 仅安装 cookie 不够：网页端应用还会读取 `localStorage.userToken`；因此需要把当前
+ * 请求所用的 token 安装到页面，使网页端应用按其正常初始化流程启动。
+ * 这仍然是对网页端私有接口的非官方接入，不代表服务端认可、政策合规或账号安全保证。
  *
  * ## 边界（重要）
  *

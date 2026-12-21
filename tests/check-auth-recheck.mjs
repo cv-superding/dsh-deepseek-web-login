@@ -6,8 +6,8 @@
  *     is_muted=false 时清掉旧标记（提前看见解除）。
  *
  * F2：请求被判 AUTH 后，宿主先用同一份凭证做只读探活复核（index.ts recordCallOutcome）：
- *       复核也失败 ⇒ 照旧写 lastVerifyError（确认失效）
- *       复核通过   ⇒ **不标记**（端点级误判有出口，健康账号不会被 0.1.80 的拦截锁死）
+ *       复核通过或失败原因不是明确授权错误 ⇒ **不标记**（账号限制/网络拒绝不能锁死健康凭证）
+ *       复核以明确授权错误失败 ⇒ 写 lastVerifyError
  *       复核自身失败（网络）⇒ 不标记（误标代价远大于漏标）
  *
  * 用法: node tests/check-auth-recheck.mjs
@@ -20,7 +20,7 @@ import { join } from 'node:path'
 const HOME = mkdtempSync(join(tmpdir(), 'dswl-recheck-'))
 process.env.DSH_HOME = HOME
 
-const { listAccounts, upsertAccount } = await import('../src/accounts.ts')
+const { listAccounts, setActiveAccount, upsertAccount } = await import('../src/accounts.ts')
 const { writeAuth } = await import('../src/auth.ts')
 const { probeOnce } = await import('../src/probe.ts')
 const { setFetchImpl } = await import('../src/webapi.ts')
@@ -99,11 +99,25 @@ await test('F1：响应里没有 chat 字段 → 不动 limit（不猜）', asyn
   assert.ok(record?.limit, 'chat 缺失时不得清空已有 limit（那是"没探到"，不是"没受限"）')
 })
 
-await test('F1：muted=true 但服务端没给 mute_until → 不写 limit（没有可展示的）', async () => {
+await test('F1：muted=true 但服务端没给 mute_until → 保留本地观察期限', async () => {
   setFetchImpl(async () => new Response(JSON.stringify(mutedEnvelope(0)), { status: 200 }))
   await probeOnce(AUTH)
   const record = listAccounts().find((item) => item.token === AUTH.token)
-  assert.equal(record?.limit, undefined, '无解除时间的受限不写 untilMs=0（徽章也不亮）')
+  assert.ok(record?.limit?.untilMs > Date.now(), '明确受限但无解除时间时仍需阻止后续自动轮换')
+})
+
+await test('F1：users/current 返回 HTTP 403 限制信封 → 探活写回限制，不标记凭证失效', async () => {
+  const restrictedAuth = { ...AUTH, token: 'tok-current-403' }
+  upsertAccount({ ...restrictedAuth, id: 'acc_current_403' })
+  setActiveAccount('acc_current_403')
+  const body = { code: 0, data: { biz_code: 10, biz_msg: 'USER_IS_BANNED' } }
+  setFetchImpl(async () => new Response(JSON.stringify(body), { status: 403 }))
+  const outcome = await probeOnce(restrictedAuth)
+  const record = listAccounts().find((item) => item.token === restrictedAuth.token)
+  assert.equal(outcome?.ok, false, '明确限制不能伪装成探活成功')
+  assert.equal(outcome?.errorKind, 'restriction')
+  assert.ok(record?.limit?.untilMs > Date.now(), '403 限制需要落成本地观察期限')
+  assert.equal(record?.lastVerifyError, undefined, '限制响应不能把登录态标记为失效')
 })
 
 // ── F2：AUTH 先复核再标记 ───────────────────────────────────
@@ -157,8 +171,10 @@ async function waitFor(predicate, what, timeoutMs = 5000) {
 }
 
 await test('F2：请求 AUTH + 复核探活通过 ⇒ 不标记（端点级误判有出口）', async () => {
-  writeAuth(AUTH)
-  upsertAccount({ ...AUTH, id: 'acc_F2a' })
+  const auth = { ...AUTH, token: 'tok-recheck-auth-ok' }
+  upsertAccount({ ...auth, id: 'acc_F2a' })
+  setActiveAccount('acc_F2a')
+  writeAuth(auth)
   currentHits = 0
   const adapter = await bootAdapter()
   setFetchImpl(async (input) => {
@@ -186,9 +202,98 @@ await test('F2：请求 AUTH + 复核探活通过 ⇒ 不标记（端点级误�
   assert.equal(record?.lastVerifyError, undefined, '复核通过 ⇒ 绝不能写 lastVerifyError（否则 0.1.80 拦截会锁死健康账号）')
 })
 
+await test('F1：HTTP 403 禁言信封记录解除时间且不标记凭证失效', async () => {
+  const auth = { ...AUTH, token: 'tok-recheck-403-muted' }
+  writeAuth(auth)
+  upsertAccount({ ...auth, id: 'acc_F1_403' })
+  setActiveAccount('acc_F1_403')
+  const muteUntil = Math.floor(Date.now() / 1000) + 3600
+  const adapter = await bootAdapter()
+  setFetchImpl(async (input) => {
+    const url = String(input)
+    if (url.includes('chat_session/create')) {
+      return new Response(JSON.stringify({ code: 0, data: { biz_data: { id: 's-1' } } }), { status: 200 })
+    }
+    if (url.includes(CHALLENGE_URL)) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: { biz_code: 5, biz_msg: 'user is muted', biz_data: { mute_until: muteUntil } },
+      }), { status: 403 })
+    }
+    return new Response('not found', { status: 404 })
+  })
+  await driveOneAuthRound(adapter)
+  await waitFor(() => listAccounts().find((item) => item.token === auth.token)?.limit?.untilMs, '账号限制写回')
+  const record = listAccounts().find((item) => item.token === auth.token)
+  assert.ok(record, '自证：测试账号真实落入账号库')
+  assert.equal(record.limit?.untilMs, muteUntil * 1000)
+  assert.equal(record.lastVerifyError, undefined, '账号限制不能被写成凭证失效')
+})
+
+await test('F2：请求 AUTH + 复核裸 HTTP 403 ⇒ 不标记凭证失效', async () => {
+  const auth = { ...AUTH, token: 'tok-recheck-403' }
+  writeAuth(auth)
+  upsertAccount({ ...auth, id: 'acc_F2c' })
+  setActiveAccount('acc_F2c')
+  currentHits = 0
+  const adapter = await bootAdapter()
+  setFetchImpl(async (input) => {
+    const url = String(input)
+    if (url.includes('chat_session/create')) {
+      return new Response(JSON.stringify({ code: 0, data: { biz_data: { id: 's-1' } } }), { status: 200 })
+    }
+    if (url.includes(CHALLENGE_URL)) {
+      return new Response(JSON.stringify({ code: 40003, msg: 'Authorization Failed (invalid token)' }), { status: 200 })
+    }
+    if (url.includes(CURRENT_URL)) {
+      currentHits += 1
+      // 403 在 users/current 上也可能表示账号侧拒绝，不能当作 token 失效。
+      return new Response('Forbidden', { status: 403 })
+    }
+    return new Response('not found', { status: 404 })
+  })
+  await driveOneAuthRound(adapter)
+  await waitFor(() => currentHits >= 1, '复核探活发出（currentHits>=1）')
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  const record = listAccounts().find((item) => item.token === auth.token)
+  assert.ok(record, '自证：测试账号真实落入账号库')
+  assert.equal(record.lastVerifyError, undefined, '裸 403 复核失败不能写成凭证失效')
+})
+
+await test('F2：users/current 的 403 明确写 invalid token ⇒ 标记凭证失效', async () => {
+  const auth = { ...AUTH, token: 'tok-recheck-403-auth' }
+  writeAuth(auth)
+  upsertAccount({ ...auth, id: 'acc_F2d' })
+  setActiveAccount('acc_F2d')
+  currentHits = 0
+  const adapter = await bootAdapter()
+  setFetchImpl(async (input) => {
+    const url = String(input)
+    if (url.includes('chat_session/create')) {
+      return new Response(JSON.stringify({ code: 0, data: { biz_data: { id: 's-1' } } }), { status: 200 })
+    }
+    if (url.includes(CHALLENGE_URL)) {
+      return new Response(JSON.stringify({ code: 40003, msg: 'Authorization Failed (invalid token)' }), { status: 200 })
+    }
+    if (url.includes(CURRENT_URL)) {
+      currentHits += 1
+      return new Response(JSON.stringify({ code: 40003, msg: 'Authorization Failed (invalid token)' }), { status: 403 })
+    }
+    return new Response('not found', { status: 404 })
+  })
+  await driveOneAuthRound(adapter)
+  await waitFor(() => currentHits >= 1, '403 授权复核探活发出')
+  await waitFor(() => listAccounts().find((item) => item.token === auth.token)?.lastVerifyError, '明确授权失败被标记')
+  const record = listAccounts().find((item) => item.token === auth.token)
+  assert.ok(record, '自证：测试账号真实落入账号库')
+  assert.match(record.lastVerifyError.message, /Authorization Failed/)
+})
+
 await test('F2：请求 AUTH + 复核探活也失败 ⇒ 确认失效，照旧标记', async () => {
-  writeAuth(AUTH)
-  upsertAccount({ ...AUTH, id: 'acc_F2b' })
+  const auth = { ...AUTH, token: 'tok-recheck-auth-fail' }
+  writeAuth(auth)
+  upsertAccount({ ...auth, id: 'acc_F2b' })
+  setActiveAccount('acc_F2b')
   currentHits = 0
   const adapter = await bootAdapter()
   setFetchImpl(async (input) => {
@@ -209,7 +314,7 @@ await test('F2：请求 AUTH + 复核探活也失败 ⇒ 确认失效，照旧�
   await driveOneAuthRound(adapter)
   await waitFor(() => currentHits >= 1, '复核探活发出（currentHits>=1）')
   await waitFor(() => {
-    const r = listAccounts().find((item) => item.token === AUTH.token)
+    const r = listAccounts().find((item) => item.token === auth.token)
     return r?.lastVerifyError !== undefined
   }, '复核确认失效并标记')
 })

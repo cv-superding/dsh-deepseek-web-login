@@ -9,6 +9,9 @@ const srcAccounts = readFileSync('src/accounts.ts', 'utf8')
 //    涉及**语句顺序**的不变量只能读源码判，否则守的是一个不稳定的形状。
 const srcWebapi = readFileSync('src/webapi.ts', 'utf8')
 const srcBrowserTransport = readFileSync('src/browser-transport.ts', 'utf8')
+const srcBrowserLogin = readFileSync('src/browser-login.ts', 'utf8')
+const srcNetDiagnostics = readFileSync('src/net-diagnostics.ts', 'utf8')
+const srcLogin = readFileSync('src/login.ts', 'utf8')
 const srcIndex = readFileSync('src/index.ts', 'utf8')
 
 const checks = {
@@ -49,7 +52,7 @@ const checks = {
   'imageRequestPricing（否则压缩静默失效）': host.includes('imageRequestPricing'),
   '丢弃载荷落盘（rejected.jsonl）': host.includes('rejected.jsonl'),
   '会话清理开关': host.includes('deleteWebSessions'),
-  '请求闸门（串行 + 最小间隔，防风控）': host.includes('createRequestGate') && host.includes('gatedStream'),
+  '请求闸门（串行 + 最小间隔，本机请求控制）': host.includes('createRequestGate') && host.includes('gatedStream'),
   '闸门覆盖会话标题等辅助调用': host.includes('session-title'),
   'client 显示当前节流策略': client.includes('请求节流'),
   '间隔是随机区间（非固定值）': host.includes('maxRequestIntervalMs') && host.includes('nextGap'),
@@ -61,10 +64,19 @@ const checks = {
   'client 退出按钮': client.includes('退出当前账号'),
   'client 换号入口': client.includes('退出并登录其它账号'),
   'client 退出二次确认': client.includes('确认退出？'),
-  '登录窗口报干净 Chrome UA': host.includes('buildLoginUserAgent') && host.includes('sanitizeClientHints'),
-  'UA-CH 品牌清理': host.includes('sec-ch-ua'),
+  'legacy 登录不伪装 UA / UA-CH / navigator 身份':
+    !/\b(?:buildLoginUserAgent|sanitizeClientHints|applyBrowserFingerprint)\b|\.setUserAgent\s*\(|Object\.defineProperty\s*\(/.test(srcLogin),
+  'legacy 登录请求头按原样捕获':
+    srcLogin.includes('callback({ requestHeaders: headers })') &&
+    srcLogin.includes("buffer.userAgent = lower['user-agent']") &&
+    !/headers\[[^\]]+\]\s*=|Object\.assign\(headers/.test(srcLogin),
+  '页面指纹仅作只读观测':
+    srcLogin.includes('ua: navigator.userAgent') &&
+    srcLogin.includes('webdriver: !!navigator.webdriver') &&
+    !/Object\.defineProperty|navigator\.(?:userAgentData|webdriver)\s*=/.test(srcLogin),
+  'legacy 登录明确按原样报告且不隐藏身份':
+    /reported as-is|按原样.*报告/s.test(srcLogin) && /does not conceal its identity|不隐藏自己的身份/.test(srcLogin),
   '默认浏览器兜底入口': host.includes('/login/external') && client.includes('用我的默认浏览器登录'),
-  '页面指纹回读（可观测）': host.includes('pageBrands') && client.includes('页面看到 UA'),
   '宿主进程能力自检（utility 不开窗）': host.includes('canOpenElectronWindowWith') && host.includes('loginCapability'),
   '真实浏览器登录（CDP + 端口 0）': host.includes('remote-debugging-port=0') && host.includes('DevToolsActivePort'),
   'CDP 读 cookie 与真实请求头': host.includes('Storage.getCookies') && host.includes('requestWillBeSentExtraInfo'),
@@ -94,7 +106,7 @@ const checks = {
     !client.includes('dshDesktop') &&
     !client.includes('about:blank#') &&
     !/conversation\.view|shell\.overlay/.test(client),
-  'client 四个页签齐全（账号/模型/防风控/传输层）': ['账号', '模型', '防风控', '传输层'].every((label) => client.includes(label)),
+  'client 四个页签齐全（账号/模型/请求控制/传输层）': ['账号', '模型', '请求控制', '传输层'].every((label) => client.includes(label)),
   'client 操作反馈常驻标签栏之上（dsw-alert）': client.includes('dsw-alert'),
   'client 副标题整词不拆（deepseek-web 不会被断在连字符）': client.includes('dsw-nobreak'),
   'client 传输层卡（切换 + 一键测试）': client.includes('/transport') && client.includes('测试传输层'),
@@ -112,11 +124,12 @@ const checks = {
   'client 账号库卡片': client.includes('账号库') && client.includes('导出备份') && client.includes('确认移除？'),
   'client 受限倒计时（独立 30 秒定时器）': client.includes('dsw-limit') && client.includes('countdownTimer'),
   'client 台账小柱图（手写 SVG，不引依赖）': client.includes('dsw-spark') && client.includes('sparkSvg'),
-  'client 导出走系统「另存为」（File System Access）': client.includes('showSaveFilePicker') && client.includes('createWritable'),
+  'client account backup export requests path only; no credential JSON response route':
+    client.includes('/accounts/export') && !client.includes('/accounts/export-json'),
   'client 导入走系统「打开」框，且能取真实路径（只传路径给宿主）': client.includes('__DSH_DESKTOP_FILE_PATH__') && client.includes('application/json'),
   'client 不再让人手打备份文件路径': !client.includes('要导入的备份文件路径') && !client.includes('请先填写备份文件路径'),
-  'host 提供「另存为」所需的 export-json 路由': host.includes('accounts/export-json'),
-  'host 保留凭证不出宿主的导出回退路径': host.includes('accounts/export') && host.includes('exportAccountsToFile'),
+  'host never exposes the account backup JSON over HTTP':
+    !host.includes("route === '/accounts/export-json'") && host.includes('accounts/export') && host.includes('exportAccountsToFile'),
   'client 账号页拆两个子页（分段胶囊 + 切换函数）': client.includes('dsw-subtabs') && client.includes('selectAcctTab'),
   'client 账号库有「登录新账号」入口（以前完全没有这条入口）': client.includes('登录新账号（添加）') && client.includes('/login/add'),
   'client 退出文案写明会从账号库移除（不是"只登出"）': client.includes('从账号库移除'),
@@ -298,10 +311,11 @@ const checks = {
   // （功能早就加了，旧标题与现实矛盾），绑原文的断言会因为一次文案纠正而假红。
   'client 关于页（检查更新 + 数据位置 + 风险说明）':
     client.includes('检查更新') && client.includes('数据位置') && client.includes('关于「自动换号」'),
-  // 同样断意图：注释里必须留着"关联风险"与"默认关闭"这两个设计决策，
-  // 而不是留某一句话的原文。
-  '源码注释写明自动换号的风险与默认关闭':
-    srcAccounts.includes('关联') && srcAccounts.includes('直接冲突') && srcAccounts.includes('默认关闭'),
+  // 断安全边界：自动换号默认关闭，不能用账号轮换继续请求或解除服务端限制。
+  '源码安全说明警告自动换号默认关闭且不能绕过服务限制':
+    srcAccounts.includes('自动换号默认关闭') &&
+    srcAccounts.includes('切换账号不会解除服务端限制') &&
+    srcAccounts.includes('不要依靠账号轮换继续请求'),
   'client 未登录时说明可用登录路径': client.includes('调试协议，自动读取凭证'),
   'client 模块 id 正确': client.includes('id: "dsh-deepseek-web-login"'),
   'client 槽位名合法': client.includes('settings.section'),
@@ -390,8 +404,9 @@ const checks = {
   // 审计 F19：hours 取整；间隔按「本次开始 − 上次结束」算
   'host 台账 hours 取整且间隔按结束时刻算':
     host.includes('Math.floor(input)') && host.includes('entry.at - entry.ms - lastEnd'),
-  // 审计 F22：另存为失败必须 abort（否则留下未提交的临时文件/句柄）。file-picker 进 client bundle。
-  'client 另存为失败要 abort writable': client.includes('abort(error)'),
+  // 账号备份现在由宿主直接写盘，client 不再把凭证内容交给 File System Access writable。
+  'client 账号备份只请求宿主路径，不携带另存为凭证写入逻辑':
+    client.includes('/accounts/export') && !client.includes('showSaveFilePicker') && !client.includes('abort(error)'),
   // 审计 F16：请求体超限给结构化错误；路径导入只接受普通文件
   'host 请求体超限给结构化错误': host.includes('请求体过大（上限'),
   'host 路径导入只接受普通文件': host.includes('不是普通文件'),
@@ -573,7 +588,7 @@ const checks = {
     /append\(accountsMsg\.node\)/.test(client) &&
     client.includes('✅ 当前') &&
     client.includes('❔ 未校验') &&
-    client.includes('⏳ 受限至') &&
+    client.includes('⏳ 限制记录至') &&
     client.includes('❌ 需要重新登录') &&
     client.includes('⚠️ 导出的备份文件就是可完整登录的凭证') &&
     !/\*\*可完整登录的凭证\*\*/.test(client) &&
@@ -869,8 +884,8 @@ const checks = {
   'host 的失效判据是**白名单**（只认授权类字样；网络类必须放行，否则一次断网就锁死健康账号）':
     /function isAuthFailureMessage\(message\)/.test(host) &&
     host.includes('authorization failed|invalid token|unauthori[sz]ed') &&
-    // 正向：状态码要带 HTTP 前缀（裸数字会认错）
-    /HTTP\\s\*40\[13\]\\b/.test(host),
+    // 正向：只有明确的 HTTP 401 单独算授权失效；403 可能是账号侧拒绝
+    /HTTP\\s\*401\\b/.test(host),
   // ⚠️ 锚点必须锁进唯一表达式 —— 0.1.78 的 `attempt < 2` 就是被无关代码蒙混、改坏了也不报红。
   'host 图片上传遇授权失败即中止剩余（并算出 skipped 数量，而不是默默少传几张）':
     /if \(error\?\.code === "AUTH"\) \{\s*skippedByAuth = kept\.length - attempted;/.test(host),
@@ -904,9 +919,12 @@ const checks = {
     !/const commit = commitCapturedAuth\(outcome\.auth\)/.test(host),
   'host 的身份回写带上 serverId（它是后续的去重键）':
     /verifiedId \? \{ serverId: verifiedId \}/.test(host),
-  // P1-2：诊断不能"顺手把传输层退回 Node"
-  'host 的网络诊断按「进来时那一个」还原传输层（不再无参退回 Node fetch）':
-    /if \(transportBefore === "injected"\) setFetchImpl\(netFetch\)/.test(host),
+  // P1-2：诊断使用当前有效传输层，不临时覆盖/切换全局 fetch。
+  'host 的网络诊断使用当前配置传输层（不临时覆盖全局 fetch）':
+    host.includes('runNetFetchDiagnostics') &&
+    host.includes('currentEffectiveFetch') &&
+    /const \{\s*fetch:\s*netFetch,\s*kind:\s*transportKind\s*\}\s*=\s*currentEffectiveFetch\(\)/.test(srcNetDiagnostics) &&
+    !srcIndex.includes('transportBefore'),
   // P1-3：提示标记必须与"真的发出去了"一致
   'host 的图片标记按「真的进了 ref_file_ids」算（keptKeys: sentKeys）':
     /keptKeys: sentKeys/.test(host) && !/const keptKeys = new Set\(kept\.map/.test(host),
@@ -1080,10 +1098,10 @@ const checks = {
   // 槽是空的 ⇒ 新建网页端会话 + 整段历史全量重发（用户现场 2026-10-02：网页端"又新建一个窗口"）。
   // 401/429/muted/busy/throttled 都是**账号级**状态，换新会话照样被限 ⇒ 保住原会话才对。
   'host 的账号级失败（认证/限流）改记 keepIds，不再退役会话':
-    /error instanceof AdapterLlmError && \(error\.code === "AUTH" \|\| error\.code === "RATE_LIMIT"\)\) keepIds\?\.add\(sessionId\)/.test(
+    /error instanceof AdapterLlmError && \(error\.code === "AUTH" \|\| error\.code === "RATE_LIMIT" \|\| error\.code === "ACCOUNT_RESTRICTED"\)\) keepIds\?\.add\(sessionId\)/.test(
       host,
     ) &&
-    /if \(code === "AUTH" \|\| code === "RATE_LIMIT"\) keepIds\?\.add\(sessionId\)/.test(host) &&
+    /if \(code === "AUTH" \|\| code === "RATE_LIMIT" \|\| code === "ACCOUNT_RESTRICTED"\) keepIds\?\.add\(sessionId\)/.test(host) &&
     // ⚠️ 打包器会**去掉单语句的花括号**（源里的 `if (x) { a() }` 在产物里是 `if (x) a()`）⇒
     // 断言里别写花括号，否则必然假红。
     /if \(accountLevel\)[\s\S]{0,24}?keepIds\?\.add\(sessionId\)/.test(host),
@@ -1216,6 +1234,10 @@ const checks = {
   //   （变异实测：删掉 `...transportExtraArgs()` 那行，两条守卫仍绿 ⇒ flag 悬空）。
   'headless 传输层确实用上了 transportExtraArgs（--no-sandbox 不能悬空）':
     /\.\.\.transportExtraArgs\(\)/.test(srcBrowserTransport),
+  '登录窗口等待不依赖启动器退出码（浏览器接管后仍能连接）':
+    !srcBrowserLogin.includes('if (child.exitCode !== null) return undefined') &&
+    srcBrowserLogin.includes('if (!cdp.isConnected())') &&
+    host.includes('isConnected'),
 
   // ── Windows：清 transport profile 必须是「先改名再删」，且收掉整棵进程树 ─────
   // 旧实现直接 `rmSync(PROFILE_DIR, { recursive: true, force: true })`：上一批

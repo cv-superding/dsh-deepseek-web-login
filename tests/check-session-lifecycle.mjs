@@ -216,20 +216,13 @@ test('isMutedError / muteUntilMs: 认得真实信封', () => {
   assert.equal(isMutedError({ code: 2, msg: 'INVALID_PARAM' }), false)
 })
 
-await run('muted：报 RATE_LIMIT + 解除时间，并带上 providerRetryAfterMs', async () => {
+await run('muted：归 ACCOUNT_RESTRICTED，保留解除时间且不进入重试', async () => {
   const { thrown, log } = await scenario({ completionResponses: [jsonResponse(REAL_MUTED)] })
   assert.ok(thrown, '必须抛出（不能假装成功）')
-  assert.equal(thrown.code, 'RATE_LIMIT', '应归到「服务端让你慢一点」这一类')
-  assert.match(String(thrown.message), /封禁|限制/, '文案要表明是账号被限制/封禁')
-  assert.match(String(thrown.message), /解除/, `消息要带解除时间：${thrown.message}`)
-  // 用户反馈过"封号报错太长" ⇒ 文案只说结论 + 解除时间，不准再写机制解释。
-  // 用长度上限当阀门（比逐字断言稳，改措辞不会假红），80 字够写「已封禁本账号，X 解除（约 N 分钟）」还有富余。
-  assert.ok(
-    String(thrown.message).length < 80,
-    `封禁文案要短，实际 ${String(thrown.message).length} 字：${thrown.message}`,
-  )
-  const retryAfter = thrown.failure?.providerRetryAfterMs ?? thrown.providerRetryAfterMs
-  assert.ok(retryAfter > 60_000, `解除时间很远时必须给出 providerRetryAfterMs（>60s）让重试策略放弃空转，实际 ${retryAfter}`)
+  assert.equal(thrown.code, 'ACCOUNT_RESTRICTED')
+  assert.ok(thrown.mutedUntilMs > Date.now(), '限制解除时间应结构化传递')
+  assert.match(String(thrown.message), /限制/, '文案要表明是账号限制')
+  assert.equal(thrown.failure?.providerRetryAfterMs ?? thrown.providerRetryAfterMs, undefined)
   assert.ok(log.includes('delete:S1'), '失败也要回收会话')
 })
 
@@ -289,71 +282,50 @@ await run('连续被限时退避渐长（首档 40s、翻倍、上限 90s + 抖�
   assert.ok(second > first || second >= 90_000, `应递增：第一次 ${first} → 第二次 ${second}`)
 })
 
-// ── 事实 ⑥（2026-09-27 现场）：SSE 节流的退避长短必须取决于「还能不能换号」──
-//
-// 用户实测：自动换号其实已经生效过，但节流之后整轮仍以 error 结束，得手点「继续」。
-// 会话日志原文：`failure:{code:"RATE_LIMIT", providerRetryAfterMs:49208}` —— 49208 > dsh-llm
-// 默认的 maxDelayMs(10s)，normal 模式下**直接放弃重试**。
-// 而"能换号就短退避"的逻辑当时只挂在 HTTP 路径上，**SSE 这条路（节流最常见的形态）根本
-// 拿不到 canFailover** ⇒ 无论能不能换号都抛 40~117s ⇒ 必然被放弃。
-
-await run('🔴 SSE 节流 + 能换号 ⇒ 秒级退避（重试立刻发生，重发时由检查点换号）', async () => {
-  const { events } = await scenario({
-    completionResponses: [sseResponse(SSE_THROTTLE)],
-    canFailover: () => true,
-  })
-  const err = events.find((e) => e.kind === 'error')
-  assert.ok(err, '应产出 error 事件')
-  assert.ok(
-    err.retryAfterMs > 0 && err.retryAfterMs < 10_000,
-    `能换号时必须给秒级退避，否则被判定"等太久"放弃重试 ⇒ 又变成"要用户手点继续"；实际 ${err.retryAfterMs}`,
-  )
-  assert.equal(err.rateLimitKind, 'throttled', '换号那条只作用于"账号节流"，别串到并发生成上')
-})
-
-await run('SSE 节流 + 不能换号 ⇒ 给足渐长退避，且不超过我们声明的上限', async () => {
-  const { events } = await scenario({
-    completionResponses: [sseResponse(SSE_THROTTLE)],
-    canFailover: () => false,
-  })
-  const err = events.find((e) => e.kind === 'error')
-  assert.ok(err.retryAfterMs >= 20_000, `同号立刻重试只会再撞一次，应给足退避，实际 ${err.retryAfterMs}`)
-  assert.ok(
-    err.retryAfterMs <= MAX_THROTTLE_RETRY_MS,
-    `超过我们声明的 maxDelayMs(${MAX_THROTTLE_RETRY_MS}) 就必被放弃，实际 ${err.retryAfterMs}`,
-  )
-})
-
-await run('SSE 节流 + canFailover 抛错 ⇒ 按"不能换号"处理（长退避，别赌）', async () => {
+// ── 事实 ⑥：SSE 限流只做有界退避，不因为候选账号短退避或换号 ──
+await run('SSE 节流 + 存在切换回调 ⇒ 仍等待至少 20 秒且不调用回调', async () => {
+  let failoverCalls = 0
   const { events } = await scenario({
     completionResponses: [sseResponse(SSE_THROTTLE)],
     canFailover: () => {
-      throw new Error('boom')
+      failoverCalls += 1
+      return true
     },
   })
   const err = events.find((e) => e.kind === 'error')
-  assert.ok(err.retryAfterMs >= 20_000, `问不出来时按保守方向（长退避），实际 ${err.retryAfterMs}`)
+  assert.ok(err, '应产出 error 事件')
+  assert.equal(err.rateLimitKind, 'throttled')
+  assert.ok(err.retryAfterMs >= 20_000, `限流后不得快速重试，实际 ${err.retryAfterMs}`)
+  assert.equal(failoverCalls, 0, 'SSE 限流不应询问换号判据')
 })
 
-await run('SSE 节流 + 没注入 canFailover ⇒ 与旧行为一致（长退避）', async () => {
-  const { events } = await scenario({ completionResponses: [sseResponse(SSE_THROTTLE)] })
-  const err = events.find((e) => e.kind === 'error')
-  assert.ok(err.retryAfterMs >= 20_000, `不动这个开关的人必须无感，实际 ${err.retryAfterMs}`)
+await run('SSE 节流退避有界且逐步增加', async () => {
+  const one = await scenario({ completionResponses: [sseResponse(SSE_THROTTLE)] })
+  const first = one.events.find((e) => e.kind === 'error')?.retryAfterMs ?? 0
+  const two = await scenario({ completionResponses: [sseResponse(SSE_THROTTLE)] })
+  const second = two.events.find((e) => e.kind === 'error')?.retryAfterMs ?? 0
+  for (const value of [first, second]) {
+    assert.ok(value >= 20_000, `退避至少 20s，实际 ${value}`)
+    assert.ok(value <= MAX_THROTTLE_RETRY_MS, `退避不能超过 ${MAX_THROTTLE_RETRY_MS}，实际 ${value}`)
+  }
+  assert.ok(second > first || second >= 90_000, `应逐步增加：${first} → ${second}`)
 })
 
-await run('toast 形态的节流同样认 canFailover（同一个语义两个出口，口径必须一致）', async () => {
+await run('toast 形态的节流同样不触发换号', async () => {
   const TOAST = `event: toast\ndata: ${JSON.stringify({ content: REAL_THROTTLE })}\n\n`
+  let failoverCalls = 0
   const { events } = await scenario({
     completionResponses: [sseResponse(TOAST)],
-    canFailover: () => true,
+    canFailover: () => {
+      failoverCalls += 1
+      return true
+    },
   })
   const err = events.find((e) => e.kind === 'error')
   assert.ok(err, `应产出 error 事件，实际 ${JSON.stringify(events)}`)
-  assert.equal(err.rateLimitKind, 'throttled', `toast 这条也要归到账号节流，实际 ${JSON.stringify(err)}`)
-  assert.ok(
-    err.retryAfterMs < 10_000,
-    `error 事件那条给短退避、toast 这条给长退避 ⇒ 用户会遇到"有时自己接下去、有时必须手点"；实际 ${err.retryAfterMs}`,
-  )
+  assert.equal(err.rateLimitKind, 'throttled')
+  assert.ok(err.retryAfterMs >= 20_000)
+  assert.equal(failoverCalls, 0)
 })
 
 await run('SSE 错误事件里的「并发生成」→ 归类为可重试的 RATE_LIMIT', async () => {
@@ -411,122 +383,54 @@ await run('普通业务错误不得被节流判据误伤（仍不可重试）', 
   assert.equal(thrown?.code, 'PROVIDER_ERROR', `不是限流就别重试，实际 ${thrown?.code}`)
 })
 
-// ── 事实 ⑦：当前账号被限时，"能不能换号接着干"决定退避长短 ──
-// 背景：封禁（user is muted）过去把**解除时间**当退避 ⇒ 重试策略直接放弃 ⇒ 整轮停下来
-// 等用户手动点「继续」。现在有了自动换号，只要**还有可用账号**，就该给一个短退避让重试立刻
-// 发生 —— 重发时自动换号的检查点会换上可用账号，整轮任务自己就能接下去。
-await run('muted + 能换号 ⇒ 给短退避（让重试立刻发生，而不是放弃）', async () => {
-  const { thrown } = await scenario({
-    completionResponses: [jsonResponse(REAL_MUTED)],
-    canFailover: () => true,
-  })
-  const retryAfter = thrown?.failure?.providerRetryAfterMs ?? thrown?.providerRetryAfterMs
-  assert.ok(
-    retryAfter > 0 && retryAfter < 10_000,
-    `要秒级退避，实际 ${retryAfter}（给了解除时间就等于放弃重试，白等几小时）`,
-  )
-})
-
-await run('muted + 不能换号 ⇒ 仍是解除时间（放弃重试，不做无用空转）', async () => {
-  const { thrown } = await scenario({
-    completionResponses: [jsonResponse(REAL_MUTED)],
-    canFailover: () => false,
-  })
-  const retryAfter = thrown?.failure?.providerRetryAfterMs ?? thrown?.providerRetryAfterMs
-  assert.ok(retryAfter > 60_000, `没有别的账号可用时不该给短退避（会一直空转），实际 ${retryAfter}`)
-})
-
-await run('muted + 没注入 canFailover ⇒ 与旧行为完全一致', async () => {
-  const { thrown } = await scenario({ completionResponses: [jsonResponse(REAL_MUTED)] })
-  const retryAfter = thrown?.failure?.providerRetryAfterMs ?? thrown?.providerRetryAfterMs
-  assert.ok(retryAfter > 60_000, `默认必须保持旧行为（不动这个开关的人无感），实际 ${retryAfter}`)
-})
-
-await run('muted + canFailover 抛错 ⇒ 按"不能"处理（问不出来就别赌）', async () => {
+// ── 事实 ⑦：明确账号限制后停止，不重试也不换号 ──
+await run('muted ⇒ ACCOUNT_RESTRICTED，不可重试且不询问账号切换', async () => {
+  let failoverCalls = 0
   const { thrown } = await scenario({
     completionResponses: [jsonResponse(REAL_MUTED)],
     canFailover: () => {
-      throw new Error('boom')
+      failoverCalls += 1
+      return true
     },
   })
-  const retryAfter = thrown?.failure?.providerRetryAfterMs ?? thrown?.providerRetryAfterMs
-  assert.ok(retryAfter > 60_000, `异常要保守处理，实际 ${retryAfter}`)
+  assert.equal(thrown?.code, 'ACCOUNT_RESTRICTED')
+  assert.ok(thrown?.mutedUntilMs > Date.now(), '限制解除时间应结构化传递')
+  assert.equal(thrown?.providerRetryAfterMs, undefined, '限制响应不应进入重试策略')
+  assert.equal(failoverCalls, 0, '限制响应不能询问換号判据')
 })
 
-// ── 事实 ⑧：限流也要走同一条"能不能换号"的分流（0.5.2）──
-// 之前限流固定给 20 秒退避 + **同一个号**重试 ⇒ 多半还失败 ⇒ 整轮停下来要用户手动重发。
-// 而封禁那条早就有了短退避 + 换号的救急路径 —— 两者不对称。现在补齐：
-// 能换号 ⇒ 2 秒（重发时检查点会换上别的号）；不能换号 ⇒ 仍 20 秒（同号立刻重试只会再撞一次）。
+await run('muted 没有有效解除时间 ⇒ 记录保守的本地观察期限', async () => {
+  const body = JSON.stringify({ code: 0, msg: '', data: { biz_code: 5, biz_msg: 'user is muted' } })
+  const { thrown } = await scenario({ completionResponses: [jsonResponse(body)] })
+  assert.equal(thrown?.code, 'ACCOUNT_RESTRICTED')
+  assert.ok(thrown?.mutedUntilMs > Date.now(), '未知解除时间需要保留本地限制标记')
+  assert.match(String(thrown.message), /未给出解除时间/)
+})
+
+// ── 事实 ⑧：限流可退避重试，但不切换账号 ──
 const THROTTLE_ENVELOPE = throttleEnvelope(40029, 'request rejected by policy')
 
-await run('限流 + 能换号 ⇒ 也给短退避（换号比干等 20 秒有用）', async () => {
-  const kinds = []
+await run('限流 ⇒ 至少等待 20 秒，且不询问账号切换', async () => {
+  let failoverCalls = 0
   const { thrown } = await scenario({
     completionResponses: [jsonResponse(THROTTLE_ENVELOPE)],
-    canFailover: (kind) => {
-      kinds.push(kind)
+    canFailover: () => {
+      failoverCalls += 1
       return true
     },
   })
   const retryAfter = thrown?.failure?.providerRetryAfterMs ?? thrown?.providerRetryAfterMs
-  assert.ok(retryAfter > 0 && retryAfter < 10_000, `能换号就该秒级重发，实际 ${retryAfter}`)
-  assert.ok(
-    kinds.length > 0 && kinds.every((kind) => kind === 'throttled'),
-    `宿主必须收到成因 'throttled'（它据此决定能不能换），实际 ${JSON.stringify(kinds)}`,
-  )
+  assert.equal(thrown?.code, 'RATE_LIMIT')
+  assert.ok(retryAfter >= 20_000, `限流退避不能落回快速重试，实际 ${retryAfter}`)
+  assert.equal(failoverCalls, 0, '限流响应不能触发账号切换')
 })
 
-await run('限流 + 不能换号 ⇒ 仍是 20 秒退避（同号立刻重试只会再撞一次）', async () => {
-  const { thrown } = await scenario({
-    completionResponses: [jsonResponse(THROTTLE_ENVELOPE)],
-    canFailover: () => false,
-  })
+await run('HTTP 403 限流且没有 Retry-After ⇒ 使用本地最小退避', async () => {
+  const body = JSON.stringify({ code: 0, data: { biz_code: 40029, biz_msg: 'request rejected by policy' } })
+  const { thrown } = await scenario({ completionResponses: [jsonResponse(body, 403)] })
   const retryAfter = thrown?.failure?.providerRetryAfterMs ?? thrown?.providerRetryAfterMs
-  assert.equal(retryAfter, 20_000, `没得换号时保持原值，实际 ${retryAfter}`)
-})
-
-await run('限流 + 没注入 canFailover ⇒ 与旧行为完全一致（20 秒）', async () => {
-  const { thrown } = await scenario({ completionResponses: [jsonResponse(THROTTLE_ENVELOPE)] })
-  const retryAfter = thrown?.failure?.providerRetryAfterMs ?? thrown?.providerRetryAfterMs
-  assert.equal(retryAfter, 20_000, `默认保持旧行为，实际 ${retryAfter}`)
-})
-
-await run('限流 + canFailover 抛错 ⇒ 按"不能"处理（问不出来就别赌）', async () => {
-  const { thrown } = await scenario({
-    completionResponses: [jsonResponse(THROTTLE_ENVELOPE)],
-    canFailover: () => {
-      throw new Error('boom')
-    },
-  })
-  const retryAfter = thrown?.failure?.providerRetryAfterMs ?? thrown?.providerRetryAfterMs
-  assert.equal(retryAfter, 20_000, `异常时保守处理，实际 ${retryAfter}`)
-})
-
-await run('🔴 成因要传对：封禁给 muted、限流给 throttled（传错宿主会用错判据）', async () => {
-  const mutedKinds = []
-  await scenario({
-    completionResponses: [jsonResponse(REAL_MUTED)],
-    canFailover: (kind) => {
-      mutedKinds.push(kind)
-      return false
-    },
-  })
-  const throttleKinds = []
-  await scenario({
-    completionResponses: [jsonResponse(THROTTLE_ENVELOPE)],
-    canFailover: (kind) => {
-      throttleKinds.push(kind)
-      return false
-    },
-  })
-  assert.ok(
-    mutedKinds.length > 0 && mutedKinds.every((kind) => kind === 'muted'),
-    `封禁那条要传 'muted'，实际 ${JSON.stringify(mutedKinds)}`,
-  )
-  assert.ok(
-    throttleKinds.length > 0 && throttleKinds.every((kind) => kind === 'throttled'),
-    `限流那条要传 'throttled'，实际 ${JSON.stringify(throttleKinds)}`,
-  )
+  assert.equal(thrown?.code, 'RATE_LIMIT')
+  assert.ok(retryAfter >= 20_000, `HTTP 403 无 Retry-After 不得落回快速默认重试，实际 ${retryAfter}`)
 })
 
 console.log(`通过 ${passed} 项${failures.length ? `，失败 ${failures.length} 项` : '，全部通过 OK'}`)

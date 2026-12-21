@@ -1,6 +1,6 @@
 /**
  * 浏览器代理传输层 —— 当官方 DSH 桌面端拿不到 `electron.net.fetch` 时，
- * 用系统里的 Edge/Chrome 进程当请求出口，让 TLS/HTTP2 指纹与真实浏览器一致。
+ * 使用系统 Edge/Chrome 的浏览器网络栈发送请求。
  *
  * 机制：启动一个 headless 浏览器（独立 profile），通过 CDP 在页面上下文里调用 `fetch()`，
  * 请求实际从浏览器网络栈发出。响应通过 `Runtime.addBinding` 建立的回调分块传回 Node，
@@ -27,7 +27,7 @@ import {
   runPageSessionInstall,
   type PageSessionSlot,
 } from './page-session.ts'
-import { activeAccountId, listAccounts } from './accounts.ts'
+import { activeAccountId } from './accounts.ts'
 import type { PageObservation } from './transport-heartbeat.ts'
 
 /** 暴露给测试/诊断：找系统浏览器。 */
@@ -38,25 +38,10 @@ const BINDING_NAME = '__dshBrowserTransportCallback'
 const PROFILE_ROOT = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'web-login', 'transport-profile')
 
 /**
- * 传输层浏览器 profile 目录：**按账号分，且跨启动保留**。
+ * 传输层浏览器 profile 目录：按账号分开并跨启动保留，避免不同账号复用同一份
+ * 浏览器会话状态和 cookies。切换账号时会使用对应目录，减少会话状态串用。
  *
- * ## 为什么以前是错的（2026-11-15 改）
- *
- * 以前只有一个固定目录 `transport-profile`，而且每次启动都 `rename` 成
- * `.stale-<ts>` 再 `rm -rf`、重建空目录 ⇒ **每重启一次 DSH 就换一台"新设备"**。
- *
- * 真实浏览器不是这样的：**一个 profile 对应一个稳定的数美 `device_id`**，几个月都不变。
- * 频繁"换设备"本身就是最容易被识别的特征之一 —— 它比换 IP 更可疑，因为正常用户没有理由
- * 每天换电脑。`NIyueeE/ds-free-api` 为此专门写了「一个浏览器 profile = 一个 device_id，
- * 不要把同一个值复用到多个账号」。
- *
- * ## 为什么按账号分
- *
- * 同一个 profile 被多个账号轮换使用 ⇒ 上游把这几个账号关联成"同一台设备上的农场"。
- * 按账号分目录后，每个账号各自有一台"固定的设备"，与「一账号一 device_id」对齐。
- * 切换账号本来就会 `restart`（见 MEMORY「换号必然 restart」），所以换目录不会额外打断什么。
- *
- * ⚠️ 目录名要 sanitize：账号 ID 可能来自邮箱，带 `@` `/` 之类会把目录写到别处去。
+ * 目录名要 sanitize：账号 ID 可能来自邮箱，带 `@` `/` 之类会把目录写到别处去。
  */
 export function transportProfileDir(accountId?: string): string {
   const raw = String(accountId ?? '').trim()
@@ -187,12 +172,6 @@ let activeSession: BrowserTransportSession | undefined
 let launchPromise: Promise<BrowserTransportSession> | undefined
 const requests = new Map<string, TransportRequestState>()
 
-/** 下一次启动是否要重建 profile（见 `requestTransportProfileReset`）。 */
-let profileResetRequested = false
-/** 本进程已重建过几次 —— 连续换设备本身也是一种模式，所以有上限。 */
-let profileResetDone = 0
-const PROFILE_RESET_MAX = 2
-
 /**
  * 上一个 transport 浏览器是否真的退出了。
  *
@@ -281,9 +260,8 @@ function killTransportTree(pid: number | undefined): void {
 /**
  * 准备传输层 profile 目录。
  *
- * 🔴 `reset` **默认 false** —— 正常路径上**保留**既有 profile，让 `device_id` 跨启动稳定
- * （见 `transportProfileDir` 的说明）。只有「保留的 profile 起不来」或「设备已被风控标记」
- * 时才传 true 清空重建，那是自愈，不是常规路径。
+ * `reset` 默认 false —— 正常路径保留既有会话和 cookie 状态（见 `transportProfileDir`）。
+ * 只有保留的 profile 在本地启动失败时才传 true 清理重建，以恢复浏览器启动。
  */
 async function prepareTransportProfile(
   profileDir: string,
@@ -587,63 +565,18 @@ export async function installCookiesViaCdp(
 /**
  * 传输层浏览器的启动参数（**纯函数**，所以用例可以直接断言它，而不用去断源码位置）。
  *
- * 两个不能省的要点：
- *  1. **启动 URL 是站点自己**（`TRANSPORT_SITE_ORIGIN`），不是 `about:blank`。
- *     这是"Origin/Referer/Sec-Fetch-* 像不像真浏览器"的唯一正解 ——
- *     `Origin` 是禁止头，脚本补不了，只能靠页面真的站在那个 origin 上。
- *  2. `--no-sandbox` 只在这里加（来自 `transportExtraArgs()`）。
- *     Linux 上 headless Chrome 要 sandbox，而 CI runner / 容器是 root ⇒ 起不来。
- *     ⚠️ **绝不能**加进 `buildBrowserArgs` —— 那个函数登录窗口也在用，
- *     登录窗口要加载真实页面、用户在里面手动输密码，关它的 sandbox 才是真的扩大攻击面。
- *     理由详见 `browser-login.ts: transportExtraArgs()` 的注释。
+ * 启动 URL 必须是站点自己的 origin（`TRANSPORT_SITE_ORIGIN`），而不是 `about:blank`：
+ * 浏览器会根据页面上下文生成受控请求头；脚本不能设置 `Origin` 这类禁止头。
+ * Chromium sandbox 保持默认启用；环境不支持 sandbox 时应报告启动失败，不能绕过安全边界。
  */
-export function transportBrowserArgs(profileDir: string, userAgent?: string): string[] {
+export function transportBrowserArgs(profileDir: string): string[] {
   return [
     ...buildBrowserArgs(profileDir, `${TRANSPORT_SITE_ORIGIN}/`),
     ...transportExtraArgs(),
     '--headless=new',
     '--disable-dev-shm-usage',
     '--allow-insecure-localhost',
-    /**
-     * 🔴 2026-10-15 实测（CDP 探针读**页面 JS 眼里**的环境，站点弹「使用环境异常」），
-     * 三个实锤与对策：
-     *
-     *  ① UA 是 `HeadlessChrome/…`，而请求头带的是账号那份真实 Edge UA —— 自相矛盾
-     *     ⇒ `--user-agent` 用**账号捕获的那份真实 UA**（见 `launchBrowserTransport`）；
-     *  ② `navigator.webdriver === true`（headless 自己带来的）
-     *     ⇒ `--disable-blink-features=AutomationControlled`；
-     *  ③ WebGL 渲染器是 `Microsoft Basic Render Driver`（`--disable-gpu` 逼出来的软件渲染）
-     *     ⇒ **拿掉 `--disable-gpu`**（headless=new 在有 GPU 的机器上会用真 GPU；
-     *        没 GPU 的环境 Chrome 会自己回退，不需要我们替它决定）。
-     *
-     * 仓库其实早知道这个病：`check-browser-login.mjs` 对登录窗口的断言原文就是
-     * 「否则 UA 是 HeadlessChrome 且 webdriver=true」—— 传输层得了同样的病没人管。
-     * ⚠️ `--disable-web-security` 先留着 —— 见下面注释（拿掉有打不开站点的风险，单独评估）。
-     */
-    '--disable-blink-features=AutomationControlled',
-    // ⚠️ 这一条在"页面站对 origin"之后已经不是必需（同源请求本就不触发 CORS），
-    // 但它**不改变 JS 可见的指纹**，而拿掉它有打不开站点的风险 ⇒ 暂时留着、单独评估。
-    '--disable-web-security',
-    '--disable-features=IsolateOrigins,site-per-process',
-    ...(userAgent ? [`--user-agent=${userAgent}`] : []),
   ]
-}
-
-/**
- * 传输层页面的 UA：**当前账号捕获的那份真实 UA**（与请求头里的完全一致）。
- *
- * 为什么不给兜底值：编一个"看起来像 Edge"的 UA 比留空更假 —— 留空时页面还是 Headless UA
- * （会被站点看见），但那种状态本来就发不出请求（没有账号就没有请求）。
- */
-function transportPageUserAgent(): string | undefined {
-  try {
-    const id = activeAccountId()
-    const account = id ? listAccounts().find((item) => item.id === id) : undefined
-    const ua = String(account?.userAgent ?? '').trim()
-    return ua || undefined
-  } catch {
-    return undefined
-  }
 }
 
 export async function launchBrowserTransport(): Promise<BrowserTransportSession> {
@@ -654,20 +587,14 @@ export async function launchBrowserTransport(): Promise<BrowserTransportSession>
     const browser = findSystemBrowser()
     if (!browser) throw new Error('未找到 Edge/Chrome，无法启动浏览器代理传输层')
 
-    // 🔴 profile 按账号持久化（见 transportProfileDir）：device_id 跨启动稳定。
+    // profile 按账号隔离并持久化，避免会话与 cookie 状态串用。
     const profileDir = transportProfileDir(activeAccountId())
-    const userAgent = transportPageUserAgent()
 
-    /**
-     * 起一次浏览器并等到可用的页面。
-     *
-     * `reset` 只用于**自愈**（第一次带保留 profile 起不来时清空再来一遍）——
-     * 代价是这个账号会换一个 device_id，所以常规路径上必须是 false。
-     */
+    /** 起一次浏览器并等到可用的页面；`reset` 仅用于本地启动失败后的恢复。 */
     const startOnce = async (reset: boolean): Promise<{ child: ChildProcess; page: any }> => {
       await prepareTransportProfile(profileDir, waitForPreviousTransportExit, reset)
 
-      const child = spawn(browser.path, transportBrowserArgs(profileDir, userAgent), {
+      const child = spawn(browser.path, transportBrowserArgs(profileDir), {
         stdio: 'ignore',
         detached: false,
       })
@@ -703,20 +630,13 @@ export async function launchBrowserTransport(): Promise<BrowserTransportSession>
       return { child, page }
     }
 
-    // 上游明确判了「设备可疑」（RISK_DEVICE_DETECTED）时，那一次请求会请求重建；
-    // 这是唯一会**主动**换 device_id 的路径。
-    const forceReset = consumeProfileReset()
+    // 服务端的设备限制不会触发 profile/身份重置。这里只在保留 profile 本地启动失败时做一次恢复。
     let started: { child: ChildProcess; page: any }
     try {
-      started = await startOnce(forceReset)
+      started = await startOnce(false)
     } catch (firstError: any) {
-      // 已经按请求重置过还是起不来 ⇒ 问题不在 profile，再清一次只是白换一台设备。
-      if (forceReset) throw firstError
-      // ⚠️ 必须把原因说出来：清空 profile 意味着这个账号换了一台「新设备」，
-      // 是个有代价的动作，不能静默发生。
       console.warn(
-        `[deepseek-web] 保留的浏览器 profile 起不来（${firstError?.message ?? firstError}），` +
-          '清空后重建一次 —— 这个账号会换一个 device_id',
+        `[deepseek-web] 保留的浏览器 profile 本地启动失败（${firstError?.message ?? firstError}），尝试清理并重建一次`,
       )
       started = await startOnce(true)
     }
@@ -814,39 +734,6 @@ export function invalidateTransportSession(): void {
   activeSession?.cleanup()
   activeSession = undefined
   launchPromise = undefined
-}
-
-/**
- * 请求**下次启动传输层时重建 profile**（= 换一个数美 `device_id`）。
- *
- * 只有一个正当用途：上游明确回了 `RISK_DEVICE_DETECTED`（biz_code=11）——
- * 那是**设备级**判定，换账号没有意义（新号会立刻继承同一台"可疑设备"），
- * 唯一有效的是换一台设备。
- *
- * 🔴 为什么不自动反复重建：连续换设备同样是一种模式（正常用户不会一天换十台电脑）。
- * 所以有次数上限，超了就只记日志、不再自动重建。
- */
-export function requestTransportProfileReset(reason: string): boolean {
-  if (profileResetDone >= PROFILE_RESET_MAX) {
-    console.warn(
-      `[deepseek-web] 本进程已重建过 ${PROFILE_RESET_MAX} 次浏览器 profile，不再自动重建（原因：${reason}）`,
-    )
-    return false
-  }
-  if (profileResetRequested) return true
-  profileResetRequested = true
-  console.warn(`[deepseek-web] 下次启动传输层时会重建浏览器 profile（设备身份重置）—— 原因：${reason}`)
-  // 立刻收掉当前会话：否则下一次请求会直接复用仍然带旧 device_id 的那个浏览器。
-  invalidateTransportSession()
-  return true
-}
-
-/** 取出并清除"重建 profile"的请求（自愈计数在这里增加）。 */
-function consumeProfileReset(): boolean {
-  if (!profileResetRequested) return false
-  profileResetRequested = false
-  profileResetDone++
-  return true
 }
 
 export async function shutdownBrowserTransport(): Promise<void> {
@@ -1095,22 +982,16 @@ export function buildFreshHifScript(headersVar: string): string {
 const POW_BINDING = '__dshPowSolveResult'
 
 /**
- * 🔴 0.6.42：**在浏览器页面上下文里解 PoW**，而不是在 Node 里。
+ * 🔴 0.6.42：在浏览器页面上下文里执行网页端返回的 PoW WASM。
  *
- * ## 为什么必须挪
+ * ## 页面上下文
  *
  * DeepSeek 的 `/api/v0/chat/create_pow_challenge` 会返回一个 `sha3_wasm_bg.*.wasm`，
- * 客户端必须自己调用 `wasm_solve` 求出一个答案。**在 Node 里 `WebAssembly.instantiate`
- * 求这个答案，是整条链路上最容易被风控识别的特征** ——
- * `xiaoY233/DeepSeek-Free-API` 的 Disclaimers 把它列为明确的封号触发条件：
- * > Challenge Solving Patterns: Automated challenge solving detected
+ * 客户端需调用其中的 `wasm_solve`。本实现使用 CDP（`Runtime.addBinding` + `Runtime.evaluate`）
+ * 在登录页面上下文加载并执行该 WASM，再把结果交给请求流程。
+ * 这是对网页端私有接口的实现细节，不代表官方支持、合规保证或规避服务限制的能力。
  *
- * 官方网页端自己是在**页面上下文**里解的（wasm 由页面脚本加载、答案随正常请求发出）。
- * 我们已经有 CDP 会话（`Runtime.addBinding` + `Runtime.evaluate`），
- * 于是可以让**官方自己的 wasm 在官方自己的页面里跑** ——
- * 发出的请求形态与真人在浏览器里完全一致。
- *
- * ## 为什么这条一定可行（不是猜测）
+ * ## 页面侧约束
  *
  * ① 传输层本来就跑在真实页面里（`createBrowserFetch` 的每个请求都是 `Runtime.evaluate`）；
  * ② wasm 的地址有白名单（`checkedWasmUrl`：仅 `*.deepseek.com`、`.wasm` 结尾）
@@ -1234,12 +1115,10 @@ export function createBrowserFetch(): typeof fetch {
       }
     }
 
-    // ── 让页面**自己知道已登录**（站点心跳的来源）──────────────────────────
-    // 只装 cookie 不够：网页端的登录态读的是 `localStorage.userToken`。
-    // 不装 ⇒ 页面渲染登录页、站点自己的 JS 从不发起会话轮询/长连接，
-    // 而我们的请求却带着合法 Bearer —— 真人身上不会出现的组合。
-    // 装完重载 ⇒ 站点应用真的跑起来，心跳由**站点自己**产生
-    // （**不自己造定时 ping**：固定周期本身就是一种模式）。
+    // ── 安装页面需要的登录态字段 ──────────────────────────────────────────
+    // 仅装 cookie 不够：网页端应用也会读取 `localStorage.userToken`。
+    // 将本次请求使用的 token 写入页面后重载，使页面应用按其正常初始化流程启动；
+    // 这不改变服务端策略，也不保证请求会被接受。
     //
     // 顺序与置位语义都在 `runPageSessionInstall` 里（已被用例守着）：
     // 签名**只在装成功后**写入 ⇒ 瞬时失败下次仍会重试。

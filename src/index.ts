@@ -9,7 +9,7 @@
  * 设计约束：宿主自包含打包（除 node: 与 electron 外全部 bundle），
  * 不依赖 DSH 内部包的可解析性 —— 任何装配路径（注入 / bundle / patch）都能加载。
  */
-import { maskIdentifier, readAuth, refreshVerifiedIdentity, withVerifiedIdentity, writeAuth, type WebAuth } from './auth.ts'
+import { isAuthFailureMessage, maskIdentifier, readAuth, refreshVerifiedIdentity, withVerifiedIdentity, writeAuth, type WebAuth } from './auth.ts'
 import { createRequire } from 'node:module'
 import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
@@ -45,7 +45,7 @@ import {
   DEFAULT_AUTO_SWITCH_MINUTES,
   type GateSettings,
 } from './gate.ts'
-import { decideAutoSwitch, freshThrottledIds, hasFailoverCandidate, isThrottleSwitchAllowed, type SwitchableAccount } from './auto-switch.ts'
+import { decideAutoSwitch, freshThrottledIds, hasFailoverCandidate, type SwitchableAccount } from './auto-switch.ts'
 import { browserLogin, clearBrowserLoginProfile, findSystemBrowser, openWebWindow } from './browser-login.ts'
 import { canOpenElectronWindow, clearLoginPartition, clearLoginState, closeLoginWindow, captureFromPartition, getFingerprintReport, getLastLoginResult, getLoginProgress, isLoginWindowOpen, loginWithToken, logout, openExternalLogin, openLoginWindow } from './login.ts'
 import { beginAddAccount, beginRelogin, commitCapturedAuth, endAddAccount, endRelogin } from './account-add.ts'
@@ -85,7 +85,7 @@ import {
 import { checkForUpdate, RELEASE_REPO } from './update-check.ts'
 import { pluginVersion } from './version.ts'
 import { webLoginDir } from './paths.ts'
-import { anyCredential, clearCredential, hasSavedCredential, loadCredential, saveCredential as saveLoginCredential } from './credentials.ts'
+import { clearCredential, saveCredential as saveLoginCredential } from './credentials.ts'
 import { canAttemptLogin, loginGuardStatus, recordLoginFailure, recordLoginSuccess } from './login-guard.ts'
 import { removeJournalEntry, runStartupSweep, upsertJournalEntry } from './session-journal.ts'
 import {
@@ -93,7 +93,6 @@ import {
   accountsFootprint,
   accountTitle,
   activeAccountId,
-  exportAccounts,
   exportAccountsToFile,
   importAccounts,
   legacyMigrationError,
@@ -318,7 +317,7 @@ export function apply(ctx: any, config: Config = {}): void {
   // 不该被配置文件里的旧值盖回去。闸门在这里创建并共享给适配器，设置页改完即时生效。
   const savedGate = readGateSettings()
 
-  // 临时会话清理策略：默认「攒批 + 延迟」，减少「每轮建一个立刻删一个」的机器特征。
+  // 临时会话清理策略：默认「攒批 + 延迟」，减少逐轮创建和删除临时会话的操作。
   // immediate 用老参数（1.5s / 每次一个）；deferred 用可配的延迟与批量阈值。
   // 在闸门之前算：闸门不执行它，但要**存下来**（否则保存设置页时会把它冲掉，见下面那几行）。
   const cleanupMode: SessionCleanupMode =
@@ -332,9 +331,7 @@ export function apply(ctx: any, config: Config = {}): void {
   const gate = createRequestGate({
     allowConcurrent: savedGate?.allowConcurrent ?? config.allowConcurrent === true,
     // ⚠️ min / max 必须**成对**传：createRequestGate 在只收到 `minIntervalMs` 时，
-    // 会把 `maxIntervalMs` 兜底成 min（见 gate.ts），也就是**随机区间退化成固定间隔**。
-    // 2026-09-12 实测：设置页保存的 2000~4000，重启 DSH 后就变成固定 2000ms；
-    // 而固定间隔恰恰是最典型的机器特征，用户完全不知情（日志里只会显示"区间 2000~2000"）。
+    // 会把 `maxIntervalMs` 兜底成 min（见 gate.ts），设置页的范围就会退化成固定间隔。
     minIntervalMs: savedGate?.minRequestIntervalMs ?? config.minRequestIntervalMs ?? DEFAULT_MIN_REQUEST_INTERVAL_MS,
     maxIntervalMs: savedGate?.maxRequestIntervalMs ?? config.maxRequestIntervalMs ?? DEFAULT_MAX_REQUEST_INTERVAL_MS,
     // 长任务保护：连续 N 次请求后强制长休一次（0 = 关闭）。
@@ -392,29 +389,11 @@ export function apply(ctx: any, config: Config = {}): void {
   )
 
   // ── 自动切换账号（**检查点式**，刻意不用定时器）────────────────────────
-  // 为什么不用 setInterval：本项目对定时器有过教训（见 gate.ts 里"unref 有前科"那段）——
-  // 宿主关停时定时器会拖住进程，要正确清理又得管一套生命周期。改成**请求进入时的检查点**：
-  // 每次有请求要发（闸门放行之前）顺带判断一次"该不该换号"。
-  // 语义上也更准：没有请求就没有风控暴露，本来也不需要换号。
+  // 在请求进入闸门前检查切换条件，避免额外的后台定时器和关停清理逻辑。
   //
-  // ⚠️ 它**只看时间**，不看限流状态：定时均衡轮换是把单账号密度摊薄（分散），
-  // 而"一被限流就换号"会让同一出口 IP 上多号交替活跃（更像有组织的规避）。两者的区别见
-  // auto-switch.ts 的模块注释。唯一的例外是**当前账号自己不可用**（失效 / 受限未解除）——
-  // 那种情况下等满 N 分钟没有意义，立刻切走。
+  // ⚠️ 自动换号默认关闭。切换账号不会解除服务端限制；遇到限流、禁言、封禁或其他拒绝时，
+  // 应停止请求并按服务方提示处理，不要把账号切换当作继续请求的手段。
   let lastAutoSwitchAt = Date.now()
-  /**
-   * 上一次**真正换过号**的时刻（自动或手动），0 = 本次启动还没换过。
-   *
-   * 🔴 为什么不能用上面那个 `lastAutoSwitchAt` 代替：它在启动时被初始化成"启动时刻"
-   * （`isSwitchDue` 要的是"从启动算起过了多久"）。而限流换号有自己的**冷却**（距上次换号
-   * 至少 3 分钟），若拿"启动时刻"当"上次换号"，就会**每次重启后都开出一段"限流也不换号"
-   * 的窗口** —— 实测 2026-09-27：插件 10:56:30 启动、10:57:54 撞限流，距启动只有 73 秒
-   * ⇒ 被自己的冷却挡掉，用户看到的是"依旧没有自动切换账号"。
-   * 用它之后语义才对：**没换过号 ⇒ 不套冷却**（限流是明确的坏状态，值得立刻换走）。
-   *
-   * 只在**换号成功**（含手动切号）时更新；探活失败、换号抛错都不算换过号。
-   */
-  let lastSwitchedAt = 0
   /**
    * 最近一次**自动**换号的记录（只给界面显示用，不落盘）。
    *
@@ -426,15 +405,10 @@ export function apply(ctx: any, config: Config = {}): void {
   /** 本轮探活失败过的账号 —— 不选它们，避免在同一个坏号上反复试。进程重启即清空。 */
   const autoSwitchSkip = new Set<string>()
   /**
-   * 各账号最近一次**被限流**（throttled，不是封禁）的时刻 —— 只放内存，进程重启即清空。
-   *
-   * 为什么不写进账号记录：限流是**瞬时**反馈（窗口几十秒到十几分钟），而账号记录里的 `limit`
-   * 表达的是"服务端给了明确解除时间的账号级限制"。混在一起会让界面把"刚才发太快了"
-   * 显示成"账号受限"，而且那记录会一直留在库里。
-   *
-   * 两个用途：① 判断当前账号是不是"刚被限流"（该不该为它提前换号）
-   * ② 作为**排除项**（`freshThrottledIds`）—— 别切到另一个同样刚被限流的号上，那是白换一轮。
+   * 各账号最近一次被限流的时刻 —— 只放内存，进程重启即清空。
+   * 限流不触发自动切换；此表仅用于避免 AUTH failover 或定时轮换选中刚被限流的账号。
    */
+
   const throttleAt = new Map<string, number>()
 
   async function maybeAutoSwitch(): Promise<void> {
@@ -448,11 +422,8 @@ export function apply(ctx: any, config: Config = {}): void {
       now: Date.now(),
       accounts: accounts as SwitchableAccount[],
       currentId: activeAccountId(),
-      // 内存里的限流时刻：既决定"当前账号该不该提前切走"，也用来排除同样刚被限流的号。
+      // 最近限流的账号不作为目标；限流本身不触发切换。
       throttledAt: throttleAt,
-      // 限流那条的冷却用"上次**真的换过号**"的时刻 —— 不能传 lastAutoSwitchAt（它在启动时
-      // 就等于启动时刻，会让每次重启后的一段时间里"限流也不换号"）。见 lastSwitchedAt 的注释。
-      lastSwitchedAt,
     })
     if (decision.action !== 'switch') return
     autoSwitching = true
@@ -478,8 +449,6 @@ export function apply(ctx: any, config: Config = {}): void {
       const fromId = activeAccountId()
       if (!setActiveAccount(decision.nextId)) return
       lastAutoSwitchAt = Date.now()
-      // 「真的换过号了」—— 只有这里与"手动切号"两处推进它，限流那条的冷却据此计算。
-      lastSwitchedAt = Date.now()
       // 记下来给界面：换号那一轮会全量重发（体感是"任务突然变慢"），
       // 面板上摆出时间与两端，用户能把那次卡顿对上原因。
       const fromRecord = fromId ? readAccount(fromId) : undefined
@@ -491,11 +460,7 @@ export function apply(ctx: any, config: Config = {}): void {
       }
       logger.info?.(
         `deepseek-web: 已自动切换账号到 ${decision.nextId}（每 ${minutes} 分钟轮换` +
-          (decision.reason === 'current-unusable'
-            ? '；原账号不可用，提前切走'
-            : decision.reason === 'recently-throttled'
-              ? '；原账号刚被限流，提前切走'
-              : '') +
+          (decision.reason === 'current-unusable' ? '；原账号授权失效，提前切走' : '') +
           '）—— 换号会让投喂链断掉，下一轮会全量重发',
       )
     } catch (error: any) {
@@ -506,28 +471,11 @@ export function apply(ctx: any, config: Config = {}): void {
     }
   }
 
-  /**
-   * 「当前账号被限时，换个号还能不能接着干」—— 只决定失败该给长退避还是短退避。
-   *
-   * ⚠️ 只在用户**明确开了**自动换号（间隔 > 0）时才为真。默认关闭 ⇒ 保持原行为
-   * （长退避 ⇒ 重试策略放弃），免得把一个没打算换号的用户悄悄换到别的账号上。
-   *
-   * `kind` 区分成因：封禁（'muted'）是"这个号暂时废了"，换了就走；限流（'throttled'）
-   * 则要过窗口与冷却（见 `isThrottleSwitchAllowed`）—— 否则"每个号都被限流"时会一路换下去。
-   */
-  const canFailover = (kind?: 'muted' | 'throttled' | 'auth'): boolean => {
+  /** 只有明确凭证失效（AUTH）才允许按用户设置自动切到另一个已配置账号。 */
+  const canFailover = (_kind?: 'auth'): boolean => {
     const minutes = gate.settings().autoSwitchMinutes ?? DEFAULT_AUTO_SWITCH_MINUTES
     const now = Date.now()
-    // 限流这条路径要过**窗口 + 冷却**（与 decideAutoSwitch 共用同一个判据）。
-    // ⚠️ 这里拿 `now` 当"被限流的时刻"：调用方传 `'throttled'` 就等于告诉我们这次失败就是限流，
-    //    而真正的记录（throttleAt）要等错误上报之后才写 —— 比这里晚。
-    //    两边必须给出同一个答案，否则会出现最难查的那类故障：
-    //    给了短退避让重试快点发生，而重发时其实并不换号 ⇒ 更快地撞同一个限流，比不给还糟。
-    if (kind === 'throttled' && !isThrottleSwitchAllowed({ throttledAt: now, lastSwitchAt: lastSwitchedAt, now })) {
-      return false
-    }
-    // 'auth'（凭证被服务端作废）**刻意不过**窗口 / 冷却：那是永久性坏状态，等多久都不会自己好，
-    // 与"限流"（等一下会好）语义正好相反。死号越早换掉越好。
+    // AUTH 是明确的凭证失效；与限流/账号限制分开处理，后两者不调用此判据。
     const candidate = hasFailoverCandidate({
       minutes,
       switching: autoSwitching,
@@ -568,7 +516,7 @@ export function apply(ctx: any, config: Config = {}): void {
     sessionReuseTurns: config.sessionReuseTurns ?? DEFAULT_SESSION_REUSE_TURNS,
     autoContinue: config.autoContinue !== false,
     maxContinuations: config.maxContinuations ?? 2,
-    // 防风控：默认串行 + 每次调用之间至少 3 秒（见 README「配置」）。
+    // 请求控制：默认串行，并在调用之间保留配置的最小间隔（见 README「配置」）。
     // 取闸门的实际生效值（可能来自设置页保存的 gate.json）。
     allowConcurrent: gate.settings().allowConcurrent,
     minRequestIntervalMs: gate.settings().minRequestIntervalMs,
@@ -627,7 +575,7 @@ export function apply(ctx: any, config: Config = {}): void {
    * 用存的邮箱密码自动重登**一条**账号（0.6.14）。
    *
    * 返回结构化结果而不是抛异常；失败时把原因写清楚，交给调用方决定话术
-   * （面板上"密码不对"和"被风控"要能区分开）。
+   * （面板上"密码不对"和"服务端拒绝或限制"要能区分开）。
    */
   async function autoReloginOne(
     targetId: string,
@@ -679,7 +627,7 @@ export function apply(ctx: any, config: Config = {}): void {
   // 每 10 分钟看一眼：设置里 autoRelogin 是否为 true（**每轮重读文件** ⇒ 面板一改就生效，
   // 不用重启）；是的话挑出"已失效或快到期"的账号，串行自动重登一遍。
   // ⚠️ 用 `.unref()`：这个定时器不该拖着进程不退出。
-  // ⚠️ 串行 + 忙标记：并行开多个浏览器只会让风控看着更像机器。
+  // ⚠️ 串行 + 忙标记：避免同时启动多个浏览器登录流程造成请求重叠与资源争用。
   let autoRenewBusy = false
   const autoRenewTimer = setInterval(() => {
     void (async () => {
@@ -806,8 +754,6 @@ export function apply(ctx: any, config: Config = {}): void {
       // 优先用**发起时**捕获的 id；只在拿不到时才回退到"此刻"的当前账号。
       const accountId = info.accountId ?? activeAccountId()
       // 限流（`throttled`）与封禁（`muted`）刻意分开：限流只记内存时刻，不落盘（见 throttleAt 的注释）。
-      // ⚠️ 这一笔比 `canFailover('throttled')` **更晚**发生（那个在错误抛出的过程中就问了），
-      // 所以宿主那边是拿"当下时刻"当限流时刻来判断的 —— 两边必须同答，见 canFailover 的注释。
       if (!info.ok && info.throttled && accountId) throttleAt.set(accountId, Date.now())
       const muted = Number.isFinite(info.mutedUntilMs)
       if (!info.ok && muted && accountId) {
@@ -815,10 +761,10 @@ export function apply(ctx: any, config: Config = {}): void {
           limit: { untilMs: Number(info.mutedUntilMs), observedAt: new Date().toISOString() },
         })
         logger.warn?.(
-          `deepseek-web: 账号被临时限制，已记录解除时间 ${new Date(Number(info.mutedUntilMs)).toLocaleString()}`,
+          `deepseek-web: 已记录账号限制状态（本地观察期限至 ${new Date(Number(info.mutedUntilMs)).toLocaleString()}；不代表服务端解除时间）`,
         )
       }
-      // 0.1.61：AUTH 失败（服务端判 token 无效 / HTTP 401·403）立刻回写账号状态 ——
+      // 0.1.61：AUTH 失败（HTTP 401 或明确授权错误的 HTTP 403）立刻回写账号状态 ——
       // 之前 `lastVerifyError` 只由 30 分钟一次的探活写入，刚切到死号时界面完全静默：
       // 用户只看到一条报错，不知道是哪个账号的登录态死了（实测 2026-09-14 切号后的空窗）。
       // 回写之后账号库会立刻出现红标「需要重新登录」。
@@ -839,6 +785,12 @@ export function apply(ctx: any, config: Config = {}): void {
                 updateAccount(accountId, { lastVerifyError: undefined })
                 logger.info?.(
                   `deepseek-web: 账号 ${accountId} 请求被判 AUTH，但只读探活通过 —— 按端点级误判处理，不标记失效（本轮仍按失败计，重发即可）`,
+                )
+                return
+              }
+              if (!isAuthFailureMessage(verdict.error)) {
+                logger.info?.(
+                  `deepseek-web: 账号 ${accountId} 请求被判 AUTH，但探活失败不是明确授权错误（${verdict.error ?? '未知原因'}）—— 暂不标记凭证失效`,
                 )
                 return
               }
@@ -905,10 +857,15 @@ export function apply(ctx: any, config: Config = {}): void {
     getAuth,
     noteCall: recordCallOutcome,
     currentAccountId: activeAccountId,
+    getRestrictionUntilMs: () => {
+      const id = activeAccountId()
+      const untilMs = id ? readAccount(id)?.limit?.untilMs : undefined
+      return Number.isFinite(untilMs) ? Number(untilMs) : undefined
+    },
     gate,
     // 自动轮换账号的检查点：adapter 在闸门放行之前 await 一下（见 maybeAutoSwitch 的注释）。
     maybeAutoSwitch,
-    // 账号被限时"还能不能换号接着干" —— 决定那次失败给长退避还是短退避（见 canFailover）。
+    // AUTH 失败时可按用户设置换到另一个已配置账号；服务端限制不进入该路径。
     canFailover,
     sessionCleaner,
     config: adapterConfig,
@@ -1248,8 +1205,6 @@ export function apply(ctx: any, config: Config = {}): void {
               logger.info?.(`deepseek-web: 当前账号已切换为 ${id}`)
               // 手动切号也要重置自动轮换的计时 —— 否则用户刚切完，1 分钟后又被自动切走
               lastAutoSwitchAt = Date.now()
-              // 手动切号也算"真的换过号" ⇒ 限流冷却开始计（刚切到新号又被限流时，别立刻再换）
-              lastSwitchedAt = Date.now()
               sendJson(res, 200, { ok: true, activeId: id, ...(warning ? { warning } : {}) })
               return
             }
@@ -1333,7 +1288,7 @@ export function apply(ctx: any, config: Config = {}): void {
              *
              * 为什么需要它：自动探活 30 分钟才一次，而"我刚在浏览器里动过这个号，它现在到底还行不行"
              * 是随时会冒出来的问题 —— 以前只能等，或者切过去试（那要发一次生成请求，烧额度）。
-             * 串行 + 互斥：单次探活虽轻，一口气并发 7 个也会像脚本；狂点按钮更不该叠起来打。
+             * 串行 + 互斥：单次探活虽轻，也避免对多个账号同时探活或重复点击造成请求叠加。
              */
             if (req.method === 'POST' && route === '/accounts/refresh') {
               if (accountsRefreshInFlight) {
@@ -1382,23 +1337,6 @@ export function apply(ctx: any, config: Config = {}): void {
               try {
                 const result = exportAccountsToFile()
                 sendJson(res, 200, { ok: true, ...result, warning: '导出文件含可完整登录的凭证，请妥善保管、勿分享' })
-              } catch (error: any) {
-                sendJson(res, 500, { ok: false, error: `导出失败：${error?.message ?? error}` })
-              }
-              return
-            }
-            // 首选路径：界面弹系统「另存为」让用户自己选位置与文件名，然后把内容写进去。
-            //
-            // ⚠️ 这一条会把**明文凭证**交给渲染进程（本机回环 + DSH 同源守卫）。
-            // 为什么躲不开：要"让用户选保存位置"，只有渲染进程能弹系统对话框；
-            // 而写盘必须由拿到那份数据的一方做。反过来"宿主只收一个路径"做不到 ——
-            // File System Access 只给 FileSystemFileHandle、不暴露路径，宿主无从代写。
-            // 权衡后接受：能读到这个响应的，本来就以本机同用户进程为主，
-            // 而插件宿主自身有完整 fs 权限、直接读账号文件更省事，边际风险接近于零。
-            // 不接受的场景也有出口：/accounts/export（上面那条）始终保留，凭证不出宿主。
-            if (req.method === 'POST' && route === '/accounts/export-json') {
-              try {
-                sendJson(res, 200, { ok: true, ...exportAccounts() })
               } catch (error: any) {
                 sendJson(res, 500, { ok: false, error: `导出失败：${error?.message ?? error}` })
               }
@@ -1566,25 +1504,16 @@ export function apply(ctx: any, config: Config = {}): void {
               return
             }
             if (req.method === 'POST' && route === '/open-web') {
-              /**
-               * 🔴 打开**传输层那个分区**（`transport-profile`），不是登录用的 `browser-profile`。
-               *
-               * 为什么改（2026-11-04 用户实测）：点开的是 `browser-profile`，页面停在 `sign_in` ——
-               * 那个分区本来就没登录过（账号是靠 Chrome 捕获的），而发请求、需要过人机验证的是
-               * **传输层**那个分区。开错了分区，用户面对一个空白登录页，根本没法过验证。
-               *
-               * 所以：① 先把无头传输关掉（让出 profile 锁，否则新窗口只会把 URL 转发给无头实例、
-               * 用户什么也看不到）；② 用同一个 profile 开**可见**窗口 —— 用户在里面登录/过验证，
-               * 会话就落在传输层自己的分区里，下次请求直接用上。
-               */
-              const transportDir = join(webLoginDir(), 'transport-profile')
-              await shutdownBrowserTransport().catch(() => {})
-              const opened = await openWebWindow({ profileDir: transportDir })
+              // Open the normal user browser session; do not reuse a headless transport profile.
+              const opened = await openWebWindow()
               sendJson(res, opened.ok ? 200 : 500, opened)
               return
             }
             if (req.method === 'POST' && route === '/credentials/clear') {
-              const cleared = clearCredential(activeAccountId())
+              const activeId = activeAccountId()
+              const active = activeId ? readAccount(activeId) : undefined
+              const saved = credentialForDisplay(active?.user?.display)
+              const cleared = saved ? clearCredential(saved.email) : false
               sendJson(res, 200, { ok: true, cleared })
               return
             }
@@ -1618,7 +1547,11 @@ export function apply(ctx: any, config: Config = {}): void {
               sendJson(res, 200, {
                 provider: PROVIDER,
                 // 面板据此决定「重登」是"一键"还是"要填表"（只报布尔，不吐任何凭据内容）
-                hasSavedCredential: hasSavedCredential(activeAccountId()),
+                hasSavedCredential: Boolean(
+                  credentialForDisplay(
+                    (activeAccountId() ? readAccount(activeAccountId()!) : undefined)?.user?.display,
+                  ),
+                ),
                 loginGuard: loginGuardStatus(),
                 registeredProviders,
                 electron: canOpenElectronWindow(),
@@ -1805,7 +1738,7 @@ export function apply(ctx: any, config: Config = {}): void {
 
             // 一键重登：把所有"能匹配到邮箱密码凭证"的账号依次自动重登（0.6.14）。
             // 体量上就是"每个号跑一次无头浏览器"，所以是**串行**执行、逐个回报结果 ——
-            // 并行开 6 个浏览器只会让风控看着更像机器。
+            // 并行启动多个浏览器会造成登录请求重叠与额外资源占用，因此按账号串行处理。
             if (req.method === 'POST' && route === '/login/relogin-all') {
               const entries = readCredentialEntries()
               const targets = selectReloginTargets({
@@ -1892,8 +1825,9 @@ export function apply(ctx: any, config: Config = {}): void {
                 credInput && typeof credInput.email === 'string' && typeof credInput.password === 'string' && credInput.password
                   ? { email: String(credInput.email).trim(), password: String(credInput.password) }
                   : undefined
-              const saved =
-                freshBody?.useSaved === true ? loadCredential(activeAccountId()) ?? anyCredential() : undefined
+              const active = activeAccountId()
+              const activeRecord = active ? readAccount(active) : undefined
+              const saved = freshBody?.useSaved === true ? credentialForDisplay(activeRecord?.user?.display) : undefined
               const credentials = explicit ?? saved
               const outcome = await browserLogin({
                 ...(credentials ? { credentials } : {}),
@@ -1902,15 +1836,6 @@ export function apply(ctx: any, config: Config = {}): void {
               })
               if (outcome.ok) recordLoginSuccess()
               else recordLoginFailure(String(outcome.reason ?? 'login-failed'))
-              if (outcome.ok && credentials && freshBody?.remember === true) {
-                const key = activeAccountId() ?? credentials.email
-                try {
-                  saveLoginCredential(key, credentials)
-                  logger.info?.(`deepseek-web: 已在本机保存登录凭据（${credentials.email}），下次重登免手输`)
-                } catch (error: any) {
-                  logger.warn?.(`deepseek-web: 保存登录凭据失败：${String(error?.message ?? error)}`)
-                }
-              }
               if (outcome.ok && outcome.auth) {
                 // 0.1.82：**先校验拿到身份，再落库**。此前是先 commit 再 validate ——
                 // 而捕获出来的凭证不带身份（unverified），只能按 token 去重、而重登必然换 token
@@ -1921,6 +1846,17 @@ export function apply(ctx: any, config: Config = {}): void {
                 const commitAuth = verified ? withVerifiedIdentity(outcome.auth, check?.user) : outcome.auth
                 // 添加模式下只入库（见 account-add.ts）；默认仍是"写入并设为当前"
                 const commit = commitCapturedAuth(commitAuth)
+                // 密码必须绑定到**本次捕获提交的账号**，不能在登录前用当时的 activeAccountId：
+                // 用户登录新账号时，active id 仍可能指向另一个账号，覆盖它会导致重登拿错密码。
+                if (credentials && freshBody?.remember === true) {
+                  const key = commit.recordId ?? credentials.email
+                  try {
+                    saveLoginCredential(key, credentials)
+                    logger.info?.(`deepseek-web: 已在本机保存登录凭据（${credentials.email}），下次重登免手输`)
+                  } catch (error: any) {
+                    logger.warn?.(`deepseek-web: 保存登录凭据失败：${String(error?.message ?? error)}`)
+                  }
+                }
                 // 把这个账号的身份写回记录。
                 // 为什么必须在这里补：捕获本身只拿到 token/cookie，**不含账号名**；
                 // 不补的话列表只能显示内部 id（`acc_xxxxxxxx`），要等下一次探活（最长 30 分钟）

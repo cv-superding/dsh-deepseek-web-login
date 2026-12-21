@@ -12,8 +12,9 @@
  *  - 登录仍在**页面上下文**里做（`browserLogin({credentials})`），不在 Node 侧发密码 ——
  *    直连会被判 `RISK_DEVICE_DETECTED`。
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+import { writeJsonAtomic } from './accounts.ts'
 import { webLoginDir } from './paths.ts'
 
 export interface SavedCredentials {
@@ -33,41 +34,83 @@ function readStore(): Store {
   try {
     const raw = readFileSync(filePath(), 'utf8')
     const parsed = JSON.parse(raw)
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Store) : {}
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+
+    const source = parsed as Record<string, unknown>
+    const store: Store = {}
+    const add = (key: string, value: any) => {
+      if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') return
+      if (typeof value?.email !== 'string' || typeof value.password !== 'string') return
+      const email = value.email.trim()
+      if (!email || !value.password) return
+      store[key] = {
+        email,
+        password: value.password,
+        ...(typeof value.savedAt === 'string' ? { savedAt: value.savedAt } : {}),
+      }
+    }
+
+    // 0.6.14 wrote { entries: [...] }; migrate it in memory and persist only on an explicit save.
+    if (Array.isArray(source.entries)) {
+      for (const entry of source.entries) {
+        if (entry && typeof entry === 'object' && typeof (entry as any).email === 'string') {
+          const email = (entry as any).email.trim()
+          add(email, entry)
+        }
+      }
+      return store
+    }
+
+    for (const [key, value] of Object.entries(source)) add(key, value)
+    return store
   } catch {
     return {}
   }
 }
 
 function writeStore(store: Store): void {
-  const path = filePath()
-  const dir = webLoginDir()
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 })
-  // 原子写：先写临时文件再改名（半截文件会让下次读成空 ⇒ "记住的密码没了"）
-  const tmp = `${path}.tmp-${process.pid}`
-  writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 })
-  renameSync(tmp, path)
-  try {
-    chmodSync(path, 0o600)
-  } catch {
-    // Windows 上 chmod 基本无效；权限靠用户目录本身
-  }
+  writeJsonAtomic(filePath(), store)
 }
 
-/** 读某个 key（账号 id 或邮箱）的凭据。 */
-export function loadCredential(key: string | undefined): SavedCredentials | undefined {
+/**
+ * 读凭据。邮箱 key 可直接查；账号 id key 必须同时给出该账号的已验证邮箱，避免旧错绑记录被复用。
+ */
+export function loadCredential(key: string | undefined, expectedEmail?: string): SavedCredentials | undefined {
   if (!key) return undefined
   const store = readStore()
+  const normalizedKey = key.trim().toLowerCase()
+  const emailKey = normalizedKey.includes('@')
+  const expected = expectedEmail?.trim().toLowerCase()
   const hit = store[key]
-  if (hit && typeof hit.email === 'string' && typeof hit.password === 'string') return hit
-  // 退一步按邮箱找（账号被删了重建时 id 会变，但人还是那个人）
-  const byEmail = Object.values(store).find((item) => item?.email === key)
-  return byEmail
+  if (hit && typeof hit.email === 'string' && typeof hit.password === 'string') {
+    if (emailKey && hit.email.toLowerCase() === normalizedKey) return hit
+    if (!emailKey && expected && hit.email.toLowerCase() === expected) return hit
+  }
+  if (!emailKey && !expected) return undefined
+  const email = emailKey ? normalizedKey : expected
+  return listSavedCredentials().find((item) => item.email.toLowerCase() === email)
 }
 
-/** 任意一条可用凭据（重登时账户 id 可能对不上，用它兜底）。 */
+/** 任意一条可用凭据；调用方必须先确保它与目标账号匹配。 */
 export function anyCredential(): SavedCredentials | undefined {
-  return Object.values(readStore()).find((item) => item?.email && item?.password)
+  const entries = listSavedCredentials()
+  return entries.length === 1 ? entries[0] : undefined
+}
+
+/** 列出按邮箱去重的凭据，供自动重登按账号标识精确匹配。 */
+export function listSavedCredentials(): SavedCredentials[] {
+  const byEmail = new Map<string, SavedCredentials>()
+  for (const item of Object.values(readStore())) {
+    if (typeof item?.email !== 'string' || typeof item.password !== 'string') continue
+    const email = item.email.trim()
+    const key = email.toLowerCase()
+    if (!key || !item.password) continue
+    const previous = byEmail.get(key)
+    const currentAt = Date.parse(item.savedAt ?? '') || 0
+    const previousAt = Date.parse(previous?.savedAt ?? '') || 0
+    if (!previous || currentAt >= previousAt) byEmail.set(key, { ...item, email })
+  }
+  return [...byEmail.values()]
 }
 
 /** 保存/更新。key 建议用账号 id；同时按邮箱存一份，便于换 key 后仍能找回。 */
@@ -77,6 +120,9 @@ export function saveCredential(key: string, credentials: { email: string; passwo
   if (!email || !password) return
   const store = readStore()
   const entry: SavedCredentials = { email, password, savedAt: new Date().toISOString() }
+  for (const [storedKey, stored] of Object.entries(store)) {
+    if (stored.email.toLowerCase() === email.toLowerCase()) store[storedKey] = entry
+  }
   if (key) store[key] = entry
   store[email] = entry
   writeStore(store)
@@ -86,25 +132,27 @@ export function saveCredential(key: string, credentials: { email: string; passwo
 export function clearCredential(key: string | undefined): boolean {
   if (!key) return false
   const store = readStore()
+  const normalizedKey = key.trim().toLowerCase()
+  const matched = Object.entries(store).find(
+    ([entryKey, item]) => entryKey.toLowerCase() === normalizedKey || item.email.toLowerCase() === normalizedKey,
+  )
+  if (!matched) return false
+
+  const email = matched[1].email.toLowerCase()
   let removed = false
-  // ⚠️ 邮箱必须在**删除之前**取出来 —— 先删 key 再读，拿到的永远是 undefined，
-  // 于是"按邮箱存的那一条"留了下来（用例当场抓到：删了等于没删）。
-  const email = store[key]?.email
-  if (store[key]) {
-    delete store[key]
-    removed = true
-  }
-  if (email && store[email]) {
-    delete store[email]
-    removed = true
+  for (const [entryKey, item] of Object.entries(store)) {
+    if (entryKey.toLowerCase() === normalizedKey || item.email.toLowerCase() === email) {
+      delete store[entryKey]
+      removed = true
+    }
   }
   if (removed) writeStore(store)
   return removed
 }
 
-/** 有没有保存过（只报布尔，不吐密码）。 */
-export function hasSavedCredential(key: string | undefined): boolean {
-  return Boolean(loadCredential(key) || anyCredential())
+/** 有没有保存过（只报布尔，不吐密码）。账号 id 查询必须附带已验证邮箱。 */
+export function hasSavedCredential(key: string | undefined, expectedEmail?: string): boolean {
+  return Boolean(loadCredential(key, expectedEmail))
 }
 
 /** 彻底删掉整个文件（"清除所有已保存密码"）。 */

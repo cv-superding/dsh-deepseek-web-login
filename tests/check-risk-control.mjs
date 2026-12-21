@@ -1,19 +1,11 @@
 /**
- * 风控对齐（2026-11-15）：把社区方案里**真正能降低封号风险**的那几条落到我们自己身上。
+ * 服务端限制错误分类与请求边界回归。
  *
- * 背景：站点对**环境/设备**做了判定（「由于违规次数过多，你的账户已被临时停用」），
- * 换 IP、换账号都无效。调研 `NIyueeE/ds-free-api` 的抓包记录后确认两处结构性偏差：
- *   ① `x-hif-leim` 是 600 秒短期令牌，真实客户端按 `x-hif-ttl` 续取；我们只在登录时抓一次；
- *   ② 传输层 profile 每次启动都被清空重建 ⇒ 每次重启都换一台「新设备」。
- *
- * 这个用例守四件事：
- *  ① 封禁（10）与设备风控（11）**各自可识别**，且不互相误伤；
- *  ② 传输层 profile 按账号分目录（且路径不再等于旧的固定目录）；
- *  ③ 页面脚本真的能把过期的 hif 令牌换成页面里最新的那份（**真求值**，不是断文本）；
- *  ④ 「重建设备身份」的请求幂等、不会抛。
+ * 守住 HTTP 401/403 的授权分类、禁言/封禁字段解析、账号目录隔离和页面令牌同步；
+ * 设备限制响应不得触发浏览器身份重置或自动重试。
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -21,10 +13,9 @@ process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-risk-'))
 // 离线用例：绝不允许真去启动系统浏览器（见 check-test-isolation）。
 process.env.DSH_NO_BROWSER_TRANSPORT = '1'
 
-const { isBannedError, isMutedError, isRiskDeviceError } = await import('../src/webapi.ts')
-const { buildFreshHifScript, requestTransportProfileReset, transportProfileDir } = await import(
-  '../src/browser-transport.ts'
-)
+const { classifyHttpFailure, isBannedError, isMutedError, isRiskDeviceError } = await import('../src/webapi.ts')
+const { buildFreshHifScript, transportProfileDir } = await import('../src/browser-transport.ts')
+const { RETRY_POLICY } = await import('../src/adapter.ts')
 
 let passed = 0
 const failures = []
@@ -77,12 +68,41 @@ await test('普通错误不会被误判成封禁/设备风控', () => {
   }
 })
 
+await test('HTTP 403 单独不再映射成 AUTH；HTTP 401 仍是 AUTH', () => {
+  assert.equal(classifyHttpFailure(401, 'Unauthorized').code, 'AUTH')
+  assert.equal(classifyHttpFailure(403, 'Forbidden').code, 'PROVIDER_ERROR')
+})
+
+await test('HTTP 403 只有明确凭证错误文案时才映射成 AUTH', () => {
+  assert.equal(classifyHttpFailure(403, 'Authorization Failed (invalid token)').code, 'AUTH')
+})
+
+await test('HTTP 403 的禁言业务信封归为不可重试的账号限制并保留解除时间', () => {
+  const muteUntil = 1_800_000_123
+  const body = JSON.stringify({
+    code: 0,
+    data: { biz_code: 5, biz_msg: 'user is muted', biz_data: { mute_until: muteUntil } },
+  })
+  assert.deepEqual(classifyHttpFailure(403, body), {
+    code: 'ACCOUNT_RESTRICTED',
+    mutedUntilMs: muteUntil * 1000,
+  })
+  assert.ok(!RETRY_POLICY.retryableCodes.includes('ACCOUNT_RESTRICTED'))
+})
+
+await test('HTTP 403 的封禁响应归为不可重试限制，并记录本地观察期限', () => {
+  const body = JSON.stringify({ code: 0, data: { biz_code: 10, biz_msg: 'USER_IS_BANNED' } })
+  const failure = classifyHttpFailure(403, body)
+  assert.equal(failure.code, 'ACCOUNT_RESTRICTED')
+  assert.ok(failure.mutedUntilMs > Date.now(), '无服务端解除时间时也要保留本地限制状态')
+})
+
 // ── ② profile 按账号分 ────────────────────────────────────────
 
-await test('profile 目录按账号分（不同账号不共用一台"设备"）', () => {
+await test('profile 目录按账号分，隔离会话与 cookie 状态', () => {
   const a = transportProfileDir('alice@example.com')
   const b = transportProfileDir('bob@example.com')
-  assert.notEqual(a, b, '两个账号必须落在不同 profile')
+  assert.notEqual(a, b, '两个账号必须落在不同 profile，避免会话或 cookie 串用')
   // 用 dirname 而不是切 '/'：Windows 上是反斜杠（这条用例最初就是这么错的）。
   assert.equal(dirname(a), dirname(b), '应在同一个根目录下')
 })
@@ -151,11 +171,14 @@ await test('产物里没有反引号（它会被嵌进模板字符串）', () =>
   assert.equal(buildFreshHifScript('hdr').includes('`'), false)
 })
 
-// ── ④ 重建设备身份 ────────────────────────────────────────────
+// ── ④ 设备限制后的停止边界 ──────────────────────────────────
 
-await test('请求重建设备身份：幂等、不抛', () => {
-  assert.equal(requestTransportProfileReset('单测触发'), true)
-  assert.equal(requestTransportProfileReset('单测触发（重复）'), true)
+await test('RISK_DEVICE_DETECTED 不触发身份重置或自动重试', () => {
+  const webapi = readFileSync(new URL('../src/webapi.ts', import.meta.url), 'utf8')
+  const browserTransport = readFileSync(new URL('../src/browser-transport.ts', import.meta.url), 'utf8')
+  assert.ok(!webapi.includes('requestTransportProfileReset'), '服务端拒绝不能安排新的浏览器身份')
+  assert.ok(!webapi.includes('RISK_DEVICE_RETRY_MS'), '设备限制后不得安排自动重试')
+  assert.ok(!browserTransport.includes('requestTransportProfileReset'), '不保留服务拒绝触发的身份重置入口')
 })
 
 if (failures.length) {

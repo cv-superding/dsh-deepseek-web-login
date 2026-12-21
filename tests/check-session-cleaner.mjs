@@ -1,9 +1,8 @@
 /**
  * 临时会话清理策略回归 —— immediate / deferred / keep、攒批、批量删与回退。
  *
- * 背景：一次模型调用要发 4 个请求（建会话 → PoW → completion → 删会话）。
- * 「每轮新建一个临时会话、用完立刻删掉」是最强的机器行为特征之一（真人不会这样）。
- * 这里验证的是删除侧的三档策略与「优先一次批量删」的实现是否正确、失败是否安全回退。
+ * 背景：一次模型调用要创建会话、获取 PoW、生成 completion 并清理临时会话。
+ * 这里验证删除侧的三档策略与「优先一次批量删」实现，并检查失败时是否安全回退。
  */
 import assert from 'node:assert/strict'
 import { createSessionCleaner, DEFAULT_SESSION_CLEANUP } from '../src/webapi.ts'

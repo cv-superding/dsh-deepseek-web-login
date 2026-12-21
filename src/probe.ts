@@ -13,10 +13,8 @@
  * 为什么值得：登录态过期现在的表现是"几十步的任务跑到一半突然失败"。
  * 一次只读探活的成本可以忽略，换来的是提前知道 —— 而且探活失败**只提示、不阻断**。
  *
- * ⚠️ 更正（2026-09-12 实测）：本文档原先写"受限期间探不出限制状态"，**这是错的**。
- * `users/current` 的响应体里就带着 `chat: { is_muted, mute_until }` —— 受限期间这个字段是有效的，
- * 所以理论上探活**能**提前发现限制（目前尚未接上：限制状态仍由生成失败时的
- * `mute_until` 记入 accounts 的 limit 字段，见 webapi.ts 的 muteUntilMs）。
+ * `users/current` 的响应体可能带有 `chat: { is_muted, mute_until }`；探活会据此写入或清除账号限制状态。
+ * 明确受限但没有有效解除时间时记录本地观察期限；响应缺少 `chat` 字段时不推断，也不覆盖已有状态。
  */
 import { describeError, hasUsableAuth, isAuthFailureMessage, staleAuthRecord, type WebAuth } from './auth.ts'
 import { listAccounts, updateAccount } from './accounts.ts'
@@ -28,15 +26,16 @@ export interface ProbeOutcome {
   error?: string
   /**
    * 失败属于哪一类（仅失败时有值）：
-   * - `auth`：授权失效（token 无效 / 过期 / 401 / 403）⇒ 这个号确实要重新登录；
-   * - `transport`：网络类（断网、超时、5xx、网络挂起）⇒ 凭证可能是好的，别当它死了。
+   * - `auth`：明确授权失效（token 无效 / 过期 / 401）⇒ 这个号确实要重新登录；
+   * - `transport`：网络类（断网、超时、5xx、网络挂起）⇒ 凭证可能是好的，别当它死了；
+   * - `restriction`：服务端明确返回账号限制 ⇒ 保留限制状态，但不误标凭证失效。
    *
    * 🔴 分类必须在**写入点**就做完（0.6.6，2026-09-29）：以前两者都写进 `lastVerifyError`，
    * 而徽章 / 轮换 / 重登是否清登录态都读那个字段 ⇒ 一次机器休眠（实测
    * `net::ERR_NETWORK_IO_SUSPENDED`）就让 9 个账号同时变红，点「重登」还被清掉登录态、
    * 被迫重敲手机号 + 验证码。
    */
-  errorKind?: 'auth' | 'transport'
+  errorKind?: 'auth' | 'transport' | 'restriction'
   /** 探活成功时顺带带回来的账号身份（用来补全显示名，见下面的写回）。 */
   user?: { id?: string; display?: string }
   /** F1（0.2.0）：顺带带回来的限流状态（users/current 的 chat.is_muted / mute_until）。 */
@@ -86,7 +85,13 @@ export async function probeOnce(
           ok: false,
           at,
           error: result.error ?? '校验未通过',
-          errorKind: isAuthFailureMessage(result.error) ? 'auth' : 'transport',
+          errorKind:
+            result.errorCode === 'ACCOUNT_RESTRICTED'
+              ? 'restriction'
+              : isAuthFailureMessage(result.error)
+                ? 'auth'
+                : 'transport',
+          ...(result.limit ? { limit: result.limit } : {}),
         }
   } catch (error: any) {
     // ⚠️ 用 describeError 而不是 error.message：只留最外层会得到一句 "fetch failed"，
@@ -116,9 +121,8 @@ export async function probeOnce(
         lastCheckError: undefined,
         unverified: false,
       }
-      // F1（0.2.0）：探活顺手把限流状态写回 —— 「被限到 X」提前出现在账号徽章上，
-      // 而不是等生成请求撞 muted 才知道；is_muted=false 时**清掉**旧标记（提前看见解除）。
-      // muted=true 但服务端没给解除时间时不写：没有可展示的，写成 untilMs:0 徽章也不亮。
+      // F1（0.2.0）：探活顺手把账号限制状态写回；is_muted=false 时清掉旧标记。
+      // 对明确受限但没有服务端解除时间的响应，validateAuth 已提供本地观察期限。
       if (outcome.limit) {
         patch.limit =
           outcome.limit.muted && outcome.limit.untilMs
@@ -139,12 +143,19 @@ export async function probeOnce(
       //  ① 一次断网不该凭空造出"需要重新登录"；
       //  ② 也不该把先前真实的授权失效结论冲掉（否则真正的死号会被网络抖动洗白）。
       const failure = { at, message: String(outcome.error ?? '') }
-      updateAccount(
-        target.id,
+      const patch: Record<string, unknown> =
         outcome.errorKind === 'auth'
-          ? ({ lastVerifyError: failure, lastCheckError: undefined } as any)
-          : ({ lastCheckError: failure } as any),
-      )
+          ? { lastVerifyError: failure, lastCheckError: undefined }
+          : outcome.errorKind === 'restriction'
+            ? { lastCheckError: undefined }
+            : { lastCheckError: failure }
+      if (outcome.limit) {
+        patch.limit =
+          outcome.limit.muted && outcome.limit.untilMs
+            ? { untilMs: outcome.limit.untilMs, observedAt: at }
+            : undefined
+      }
+      updateAccount(target.id, patch as any)
     }
   }
 
@@ -156,7 +167,9 @@ export async function probeOnce(
     const tail =
       outcome.errorKind === 'auth'
         ? '授权已失效，建议重新登录'
-        : '网络类问题（凭证未判定失效，网络恢复后再试）'
+        : outcome.errorKind === 'restriction'
+          ? '服务端明确返回账号限制，请停止请求并遵循服务方提示'
+          : '网络类问题（凭证未判定失效，网络恢复后再试）'
     logger?.warn?.(`deepseek-web: 登录态探活失败 —— ${outcome.error}（${tail}）`)
   }
   return outcome

@@ -96,10 +96,15 @@ test('三张卡都用自动醒目节点（且 append 的是 .node）', () => {
 })
 
 test('关键徽章带 emoji（能用 / 要修 / 被限 一眼可分）', () => {
-  for (const marker of ['✅ 当前', '❔ 未校验', '⏳ 受限至', '❌ 需要重新登录', '❌ 登录态校验失败']) {
+  for (const marker of ['✅ 当前', '❔ 未校验', '⏳ 限制记录至', '❌ 需要重新登录', '❌ 登录态校验失败']) {
     assert.ok(CLIENT.includes(marker), `缺少徽章标记 ${marker}`)
   }
   assert.ok(COOKIES.includes('⚠️ 未记录'), 'cookie 未记录那条要带 ⚠️')
+})
+
+test('记住密码说明给出真实清除方式，不声称面板有不存在的按钮', () => {
+  assert.ok(CLIENT.includes('如需清除，请先退出 DSH，再删除 credentials.json。'))
+  assert.ok(!CLIENT.includes('可随时清除'), '不要承诺目前没有的面板清除入口')
 })
 
 test('凭证风险提示带 ⚠️（这是最需要被看见的一条）', () => {
@@ -134,8 +139,8 @@ test('醒目样式也认 ⚠️ 前缀（重要提醒不该是灰字）', () => 
 test('「一键重登」必须在账号库的按钮行里（别放在别的标签页）', () => {
   assert.ok(/accountsIOPanel\.append\([^)]*reloginAllBtn/.test(CLIENT), '按钮要挂在账号库的按钮行')
   assert.ok(/const reloginAllBtn = el\('button'/.test(CLIENT), '按钮本体要存在')
-  // 反例：曾经它被 append 到 gateCard（防风控页）—— 用户在账号库里根本找不到
-  assert.ok(!/gateCard\.append\(reloginAllRow\)/.test(CLIENT), '不许再挂在防风控页')
+  // 反例：曾经它被 append 到 gateCard（请求控制页）—— 用户在账号库里根本找不到
+  assert.ok(!/gateCard\.append\(reloginAllRow\)/.test(CLIENT), '不许再挂在请求控制页')
 })
 
 test('cookie 摘要不许再出现"还剩多少天"与 cookie 名（用户反馈：误导且啰嗦）', () => {

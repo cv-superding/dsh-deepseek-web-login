@@ -18,10 +18,11 @@
  * 用法: node tests/check-browser-login.mjs
  */
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { buildBrowserArgs, transportExtraArgs, buildCookieHeader, findSystemBrowser, parseDevToolsActivePort, pickExtraHeaders, openWebWindow, clearBrowserLoginProfile } from '../src/browser-login.ts'
+import { buildBrowserArgs, transportExtraArgs, buildCookieHeader, CdpClient, findSystemBrowser, parseDevToolsActivePort, pickExtraHeaders, openWebWindow, clearBrowserLoginProfile, waitForDebugPort } from '../src/browser-login.ts'
 import { canOpenElectronWindowWith } from '../src/login.ts'
 import { unwrapStoredToken } from '../src/auth.ts'
 
@@ -108,21 +109,13 @@ test('必须用 --remote-debugging-port=0（硬编码端口会撞 Windows 保留
   assert.deepEqual(portArgs, ['--remote-debugging-port=0'], `端口参数只能是 0（由系统分配），实际 ${JSON.stringify(portArgs)}`)
 })
 
-// 🔴 2026-10-10 外部事故：CI 的 ubuntu-latest 挂在「浏览器调试端口未就绪」，
-//   而 macOS / Windows 同commit 通过 ⇒ 根因是**Linux 上 headless Chrome 要 sandbox**，
-//   而 Linux 上跑浏览器的人只有 root（容器 / CI runner）或没有 user namespace 权限的普通用户，
-//   两种都起不来。缺这个 flag 表现为「等满 25s 拿不到 DevToolsActivePort」，
-//   **看起来像超时、实际是启动失败**。
-//
-// 🔴🔴 判据必须**分两处**断，缺一不可（0.7.3 首版只断了一处 ⇒ 是个假绿灯）：
-//   ① `transportExtraArgs()` 里**必须有** `--no-sandbox`（否则 Linux/CI 起不来）；
-//   ② `buildBrowserArgs()` 里**必须没有** —— 它被**登录窗口**（可见真实浏览器，
-//      用户在里面手动输密码）共用，加在那儿等于关掉登录窗口的进程隔离，
-//      那才是真正扩大攻击面。
-test('transportExtraArgs 带 --no-sandbox（Linux/CI 上否则起不来）', () => {
+// Chromium sandboxing must remain enabled for both the visible login browser
+// and the headless transport browser. Some root/container environments may
+// consequently be unable to start the transport browser; do not add a bypass.
+test('transportExtraArgs 不禁用 Chromium sandbox', () => {
   assert.ok(
-    transportExtraArgs().includes('--no-sandbox'),
-    `缺 --no-sandbox ⇒ Linux 上 headless Chrome 起不来（报「浏览器调试端口未就绪」）。实际：${JSON.stringify(transportExtraArgs())}`,
+    !transportExtraArgs().includes('--no-sandbox'),
+    `transportExtraArgs 不得关闭 Chromium sandbox。实际：${JSON.stringify(transportExtraArgs())}`,
   )
 })
 
@@ -166,6 +159,39 @@ test('未登录时的真实形态 {"value":null,"__version":"0"} 必须解出空
   assert.equal(unwrapStoredToken('undefined'), '')
 })
 
+test('CDP 连接状态默认关闭，并可用于区分浏览器接管与启动器退出', () => {
+  const cdp = new CdpClient('ws://127.0.0.1:1/devtools/browser/test')
+  assert.equal(cdp.isConnected(), false)
+})
+
+test('登录调试端口不能因启动器提前退出而放弃已就绪的浏览器', () => {
+  const src = readFileSync(new URL('../src/browser-login.ts', import.meta.url), 'utf8')
+  assert.equal(src.includes('if (child.exitCode !== null) return undefined'), false)
+  assert.ok(src.includes('cdp.isConnected()'), '登录轮询应以 CDP 连接状态判断浏览器是否关闭')
+})
+
+await testAsync('启动器已退出但浏览器的 DevTools HTTP 仍就绪时，等待函数保留端口', async () => {
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/browser/test' }))
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  const address = server.address()
+  assert.ok(address && typeof address === 'object')
+  const profileDir = mkdtempSync(join(tmpdir(), 'dswl-cdp-ready-'))
+  mkdirSync(profileDir, { recursive: true })
+  writeFileSync(join(profileDir, 'DevToolsActivePort'), `${address.port}\n/devtools/browser/test\n`)
+  try {
+    const exitedLauncher = { exitCode: 0, killed: false }
+    assert.equal(await waitForDebugPort(profileDir, exitedLauncher, 1_000), address.port)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
 test('AppKit 包装与裸 token 都能解出', () => {
   assert.equal(unwrapStoredToken('{"value":"dfbDggo_TOKEN","__version":"1.0.0"}'), 'dfbDggo_TOKEN')
   assert.equal(unwrapStoredToken('dfbDggo_BARE'), 'dfbDggo_BARE')
@@ -178,6 +204,8 @@ test('buildCookieHeader：只取 deepseek 域并拼成请求头', () => {
     { name: 'ds_session_id', value: 'abc', domain: '.deepseek.com' },
     { name: 'smidV2', value: 'xyz', domain: 'chat.deepseek.com' },
     { name: 'other', value: 'nope', domain: '.example.com' },
+    { name: 'suffix', value: 'bad', domain: 'deepseek.com.attacker.test' },
+    { name: 'prefix', value: 'bad', domain: 'attacker-deepseek.com' },
     { name: 2, value: 'bad' },
     null,
   ])
