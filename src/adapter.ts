@@ -821,6 +821,22 @@ export function createAdapter(deps: AdapterDeps) {
       return undefined
     },
 
+    /**
+     * 图片请求尺寸预算：DSH 0.4 起的 LlmAdapter 新增契约方法。
+     *
+     * 网页端按原图上传（不裁不缩），所以直接把归一化图片自身的宽高/字节当作目标上限；
+     * 与基类 `LlmAdapter.imageRequestTarget` 的默认实现一致。缺了它，CUA 等调用方
+     * `llm.imageRequestTarget()` 会因 `adapter.imageRequestTarget is not a function` 抛错。
+     */
+    imageRequestTarget(_provider: string, _model: string, image: { width: number; height: number; bytes: number }) {
+      return {
+        width: image.width,
+        height: image.height,
+        maxImageBytes: image.bytes,
+        imageTargetBytes: image.bytes,
+      }
+    },
+
     listModels(provider: string) {
       return Promise.resolve(MODEL_SPECS.map((spec) => modelInfoFor(provider, spec)))
     },

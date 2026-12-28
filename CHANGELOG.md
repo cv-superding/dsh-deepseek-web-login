@@ -4,6 +4,15 @@
 
 ## Unreleased
 
+## 2.5.0 — 2026-12-28
+
+适配 DSH 0.4.0-rc.1（0.4 系）：
+
+- 适配器补齐 0.4 新增的 `imageRequestTarget` 契约方法（返回原图宽高与字节预算，不裁剪），修复 CUA 等调用方触发 `adapter.imageRequestTarget is not a function` 的问题。
+- `engines.dsh` 增加 `>=0.4.0-rc.1` 下限声明：DSH 据此判断版本兼容（有此字段时忽略 peerDependencies），过旧宿主会被明确拒载而不是运行时才炸。
+- 从 `dsh.client.inject` 移除 0.4 已不存在的 `@deepseek-ai/dsh-client-runtime`（客户端 bundle 实际只依赖 `react`，旧条目无害但属于陈旧配置）。
+- 验证：在 DSH 0.4.0-rc.1 上以临时 profile 实测 host 加载、`/deepseek-web-login/api/status` 路由、client bundle 注入与 settings.section 槽位注册均正常。
+
 ## 2.4.2 — 2026-12-21
 
 - 设置页与文档把节流、清理和间隔配置明确为本机请求控制，不再暗示模拟真人或可规避服务限制；限流/禁言/封禁后应停止请求，不依赖自动换号继续请求。

@@ -1,6 +1,6 @@
 {
   "name": "dsh-deepseek-web-login",
-  "version": "2.4.2",
+  "version": "2.5.0",
   "description": "Unofficial DSH plugin: use chat.deepseek.com web models as a DSH LLM provider (browser login capture + PoW solving + SSE streaming + prompting-based tool calls), provider route deepseek-web",
   "type": "module",
   "main": "./lib/index.js",
@@ -53,7 +53,6 @@
     },
     "client": {
       "inject": [
-        "@deepseek-ai/dsh-client-runtime",
         "@deepseek-ai/dsh-client-ui-slots"
       ],
       "platform": "web"
@@ -65,7 +64,8 @@
     "prepare": "node scripts/prepare.mjs"
   },
   "engines": {
-    "node": "^22.18.0 || >=24.11.0"
+    "node": "^22.18.0 || >=24.11.0",
+    "dsh": ">=0.4.0-rc.1"
   },
   "devDependencies": {
     "@types/node": "24.13.3",
